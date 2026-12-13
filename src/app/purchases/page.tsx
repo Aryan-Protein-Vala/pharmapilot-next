@@ -1,5 +1,8 @@
 "use client";
 
+import { AddSupplierDialog, type Supplier } from "@/components/purchases/AddSupplierDialog";
+import Link from "next/link";
+import { indiaDate } from "@/lib/dates";
 import React, { useState, useEffect } from "react";
 import {
   Truck,
@@ -20,16 +23,9 @@ import {
   Layers,
   ChevronRight,
 } from "lucide-react";
+import { useStoreProfile } from "@/components/layout/AppShell";
 import { useToast } from "@/components/ui/Toast";
 import { formatINR, paiseToRupeesStr, rupeesToPaise } from "@/lib/money";
-
-interface Supplier {
-  id: string;
-  name: string;
-  gstin: string;
-  state_code: string;
-  phone: string;
-}
 
 interface ItemOption {
   id: string;
@@ -117,10 +113,12 @@ interface PurchaseReturnRecord {
 }
 
 export default function PurchasesPage() {
+  const store = useStoreProfile();
   const { success, warning, error, info } = useToast();
 
   const [activeTab, setActiveTab] = useState<"inward" | "returns">("inward");
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
+  const [addingSupplier, setAddingSupplier] = useState(false);
   const [items, setItems] = useState<ItemOption[]>([]);
   const [recentPurchases, setRecentPurchases] = useState<RecentPurchase[]>([]);
   const [availableBatches, setAvailableBatches] = useState<AvailableBatch[]>([]);
@@ -129,7 +127,7 @@ export default function PurchasesPage() {
   // Inward Form State
   const [supplierId, setSupplierId] = useState("");
   const [supplierInvoiceNo, setSupplierInvoiceNo] = useState("");
-  const [invoiceDate, setInvoiceDate] = useState(new Date().toISOString().slice(0, 10));
+  const [invoiceDate, setInvoiceDate] = useState(indiaDate());
   const [paymentMode, setPaymentMode] = useState<"credit" | "cash" | "upi">("credit");
   const [lines, setLines] = useState<PurchaseLine[]>([]);
   const [selectedItemId, setSelectedItemId] = useState("");
@@ -180,8 +178,8 @@ export default function PurchasesPage() {
           );
         }
         if (data.suppliers && data.suppliers.length > 0) {
-          if (!supplierId) setSupplierId(data.suppliers[0].id);
-          if (!returnSupplierId) setReturnSupplierId(data.suppliers[0].id);
+          setSupplierId((id) => id || data.suppliers[0].id);
+          setReturnSupplierId((id) => id || data.suppliers[0].id);
         }
       }
     } catch (err) {
@@ -252,7 +250,7 @@ export default function PurchasesPage() {
       baseUnit: String(item.baseUnit || "TAB"),
       saleUnit: String(item.saleUnit || item.baseUnit || "STRIP"),
       packSize: Number(item.packSize || 1),
-      gstRateBp: Number(item.gstRateBp || 1200),
+      gstRateBp: Number(item.gstRateBp ?? 1200),
     };
     setItems((prev) => {
       if (prev.some((i) => i.id === itemOption.id)) return prev;
@@ -276,14 +274,14 @@ export default function PurchasesPage() {
     const newLine: PurchaseLine = {
       id: `pline_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       itemId: itm.id,
-      batchNo: "BT" + Math.floor(1000 + Math.random() * 9000),
-      expiryDate: "2027-12-31",
-      qtyPacks: 10,
-      freePacks: 2, // 10+2 Free Bonus Scheme
-      ptrRupees: "70.00",
-      mrpRupees: "100.00",
+      batchNo: "",
+      expiryDate: "",
+      qtyPacks: 1,
+      freePacks: 0,
+      ptrRupees: "",
+      mrpRupees: "",
       discountPct: 0,
-      gstRateBp: itm.gstRateBp || 1200,
+      gstRateBp: itm.gstRateBp ?? 1200,
     };
 
     setLines((prev) => [...prev, newLine]);
@@ -332,6 +330,10 @@ export default function PurchasesPage() {
   const roundOffPaise = grandTotalPaise - rawTotalPaise;
 
   const handleSubmitInward = async () => {
+    if (!supplierId) {
+      warning("Supplier required", "Add or select the supplier on the invoice.");
+      return;
+    }
     if (!supplierInvoiceNo.trim()) {
       warning("Invoice No Missing", "Please enter the supplier invoice number.");
       return;
@@ -352,10 +354,10 @@ export default function PurchasesPage() {
           itemId: l.itemId,
           batchNo: l.batchNo.trim(),
           expiryDate: l.expiryDate,
-          billedBase: l.qtyPacks,
-          freeBase: l.freePacks,
-          ptrRupees: parseFloat(l.ptrRupees) || 0,
-          mrpRupees: parseFloat(l.mrpRupees) || 0,
+          qtyPacks: l.qtyPacks,
+          freePacks: l.freePacks,
+          ptrRupees: l.ptrRupees.trim() ? Number(l.ptrRupees) : null,
+          mrpRupees: l.mrpRupees.trim() ? Number(l.mrpRupees) : null,
           discountPct: l.discountPct,
           gstRateBp: l.gstRateBp,
         })),
@@ -406,9 +408,11 @@ export default function PurchasesPage() {
       return;
     }
 
-    const ratePaise = returnRateRupees
-      ? rupeesToPaise(returnRateRupees)
-      : batch.purchaseRatePaise || batch.ptrPaise;
+    if (!/^\d+(?:\.\d{1,2})?$/.test(returnRateRupees.trim())) {
+      warning("Rate required", "Enter the credit rate per base unit from the supplier’s invoice.");
+      return;
+    }
+    const ratePaise = rupeesToPaise(returnRateRupees);
     const taxablePaise = returnQtyInput * ratePaise;
     const taxPaise = Math.round((taxablePaise * batch.gstRateBp) / 10000);
     const lineTotalPaise = taxablePaise + taxPaise;
@@ -551,7 +555,7 @@ export default function PurchasesPage() {
           }`}
         >
           <Truck className="w-3.5 h-3.5 stroke-[2]" />
-          <span>Purchase Inward (10+2 Scheme)</span>
+          <span>Receive stock</span>
         </button>
 
         <button
@@ -577,24 +581,36 @@ export default function PurchasesPage() {
       {/* ==================================================================== */}
       {activeTab === "inward" && (
         <div className="space-y-4">
+          {!loading && items.length === 0 && (
+            <p className="rounded-lg border border-teal-200 bg-teal-50 p-3 text-sm text-teal-900 dark:border-teal-800 dark:bg-teal-950 dark:text-teal-100">
+              Set up a medicine in <Link href="/inventory" className="font-semibold underline">Inventory</Link> before receiving it.
+            </p>
+          )}
+
           {/* Supplier & Invoice Header Card */}
           <div className="p-4 rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm">
             <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
               <div>
-                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                <label htmlFor="purchase-supplier" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
                   Supplier / Stockist *
                 </label>
                 <select
+                  id="purchase-supplier"
                   value={supplierId}
                   onChange={(e) => setSupplierId(e.target.value)}
                   className="w-full h-8 px-2 rounded-md border border-slate-200 dark:border-navy-700 bg-slate-50 dark:bg-navy-900 text-slate-900 dark:text-slate-100 font-medium focus:outline-none focus:border-teal-500"
                 >
+                  {!suppliers.length && <option value="">Add a supplier to get started</option>}
                   {suppliers.map((s) => (
                     <option key={s.id} value={s.id}>
                       {s.name} (GSTIN: {s.gstin || "Unregistered"})
                     </option>
                   ))}
                 </select>
+                <button type="button" onClick={() => setAddingSupplier(true)}
+                  className="mt-2 inline-flex items-center gap-1 font-semibold text-teal-700 hover:underline dark:text-teal-300">
+                  <Plus size={14} aria-hidden="true" /> Add supplier
+                </button>
               </div>
 
               <div>
@@ -727,7 +743,7 @@ export default function PurchasesPage() {
                 Inward Batch Line Items ({lines.length})
               </span>
               <span className="text-[10px] text-slate-400">
-                Tax calculated strictly on Billed packs; Stock increments by (Billed + Free)
+                Stock includes billed and free packs.
               </span>
             </div>
 
@@ -762,6 +778,7 @@ export default function PurchasesPage() {
                       <td className="py-2 px-2">
                         <input
                           type="text"
+                          aria-label="Batch number"
                           value={line.batchNo}
                           onChange={(e) => {
                             const val = e.target.value;
@@ -775,6 +792,7 @@ export default function PurchasesPage() {
                       <td className="py-2 px-2">
                         <input
                           type="date"
+                          aria-label="Expiry date"
                           value={line.expiryDate}
                           onChange={(e) => {
                             const val = e.target.value;
@@ -789,6 +807,7 @@ export default function PurchasesPage() {
                         <input
                           type="number"
                           min="1"
+                          aria-label="Billed packs"
                           value={line.qtyPacks}
                           onChange={(e) => {
                             const val = parseInt(e.target.value) || 0;
@@ -803,6 +822,7 @@ export default function PurchasesPage() {
                         <input
                           type="number"
                           min="0"
+                          aria-label="Free packs"
                           value={line.freePacks}
                           onChange={(e) => {
                             const val = parseInt(e.target.value) || 0;
@@ -816,6 +836,7 @@ export default function PurchasesPage() {
                       <td className="py-2 px-2 text-right">
                         <input
                           type="text"
+                          aria-label="PTR per pack"
                           value={line.ptrRupees}
                           onChange={(e) => {
                             const val = e.target.value;
@@ -829,6 +850,7 @@ export default function PurchasesPage() {
                       <td className="py-2 px-2 text-right">
                         <input
                           type="text"
+                          aria-label="MRP per pack"
                           value={line.mrpRupees}
                           onChange={(e) => {
                             const val = e.target.value;
@@ -1047,7 +1069,7 @@ export default function PurchasesPage() {
                       setSelectedBatchForReturn(e.target.value);
                       const b = availableBatches.find((item) => item.batchId === e.target.value);
                       if (b) {
-                        setReturnRateRupees(paiseToRupeesStr(b.purchaseRatePaise || b.ptrPaise));
+                        setReturnRateRupees("");
                       }
                     }}
                     className="w-full h-8 px-2 rounded-md border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 text-xs font-semibold focus:outline-none focus:border-teal-500"
@@ -1055,14 +1077,14 @@ export default function PurchasesPage() {
                     <option value="">Choose Batch (Item Name · Batch # · Expiry · Stock)...</option>
                     {availableBatches.map((b) => (
                       <option key={b.batchId} value={b.batchId}>
-                        {b.itemName} — Batch {b.batchNo} (Exp: {b.expiryDate}) — Stock: {b.currentQtyBase} Packs
+                        {b.itemName} — Batch {b.batchNo} (Exp: {b.expiryDate}) — Stock: {b.currentQtyBase} units
                       </option>
                     ))}
                   </select>
                 </div>
 
                 <div>
-                  <label className="block text-[10px] text-slate-500 mb-1">Return Qty (Packs) *</label>
+                  <label className="block text-[10px] text-slate-500 mb-1">Return quantity (base units) *</label>
                   <input
                     type="number"
                     min="1"
@@ -1073,7 +1095,7 @@ export default function PurchasesPage() {
                 </div>
 
                 <div>
-                  <label className="block text-[10px] text-slate-500 mb-1">Return Rate (₹ PTR) *</label>
+                  <label className="block text-[10px] text-slate-500 mb-1">Return rate (₹ per base unit) *</label>
                   <div className="flex gap-2">
                     <input
                       type="number"
@@ -1131,7 +1153,7 @@ export default function PurchasesPage() {
                         <td className="p-2.5 font-semibold text-navy-900 dark:text-slate-100">{line.itemName}</td>
                         <td className="p-2.5 font-mono">{line.batchNo}</td>
                         <td className="p-2.5 font-mono text-rose-600 font-medium">{line.expiryDate}</td>
-                        <td className="p-2.5 text-right font-mono font-bold">{line.qtyBase} Packs</td>
+                        <td className="p-2.5 text-right font-mono font-bold">{line.qtyBase} units</td>
                         <td className="p-2.5 text-right font-mono">{formatINR(line.ratePaise)}</td>
                         <td className="p-2.5 text-center font-mono">{(line.gstRateBp / 100).toFixed(0)}%</td>
                         <td className="p-2.5 text-right font-mono font-bold text-navy-900 dark:text-slate-100">
@@ -1251,9 +1273,9 @@ export default function PurchasesPage() {
                 <h3 className="text-lg font-bold tracking-tight uppercase text-navy-900">
                   DISTRIBUTOR DEBIT NOTE / PURCHASE RETURN
                 </h3>
-                <p className="text-xs text-slate-600 font-semibold mt-0.5">PharmaPilot Wellness Pharmacy</p>
+                <p className="text-xs text-slate-600 font-semibold mt-0.5">{store?.name || "PharmaPilot"}</p>
                 <p className="text-[11px] text-slate-500">
-                  GSTIN: 29AABCU9603R1ZM · DL: KA-B1-2024-00123
+                  {[store?.gstin && `GSTIN: ${store.gstin}`, store?.drug_license_no_1 && `DL: ${store.drug_license_no_1}`].filter(Boolean).join(" · ")}
                 </p>
               </div>
               <div className="text-right">
@@ -1371,6 +1393,16 @@ export default function PurchasesPage() {
           </div>
         </div>
       )}
+      {addingSupplier && <AddSupplierDialog
+        onClose={() => setAddingSupplier(false)}
+        onCreated={(supplier) => {
+          setSuppliers((list) => [...list, supplier]);
+          setSupplierId(supplier.id);
+          if (!returnSupplierId) setReturnSupplierId(supplier.id);
+          setAddingSupplier(false);
+          success("Supplier added", supplier.name);
+        }}
+      />}
     </div>
   );
 }

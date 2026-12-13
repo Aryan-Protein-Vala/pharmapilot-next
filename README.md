@@ -1,83 +1,44 @@
-# PharmaPilot Next 💊
-> Next.js 14 (TypeScript) High-Performance Indian Pharmacy ERP & Point-of-Sale
+# PharmaPilot
 
-[![Next.js](https://img.shields.io/badge/Next.js-14.2-black?logo=next.js)](https://nextjs.org/)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.7-blue?logo=typescript)](https://www.typescriptlang.org/)
-[![Tailwind CSS](https://img.shields.io/badge/Tailwind-3.4-38bdf8?logo=tailwindcss)](https://tailwindcss.com/)
-[![SQLite / libSQL](https://img.shields.io/badge/SQLite-libSQL%20WAL-003B57?logo=sqlite)](https://github.com/tursodatabase/libsql)
-[![Vercel](https://img.shields.io/badge/Deployed%20on-Vercel-black?logo=vercel)](https://pharmapilot-next.vercel.app)
+PharmaPilot is a single-store pharmacy ERP with point of sale, batch inventory, distributor purchases and returns, pharmacy registers, GST reports, customer credit, day closing, and Marg migration.
 
----
+## Local review
 
-## 🚀 Live Production URL
-🔗 **[https://pharmapilot-next.vercel.app](https://pharmapilot-next.vercel.app)**
+Use Node 24 LTS, version 24.15 or later. Run the following commands from this directory.
 
----
-
-## 🌟 Key Highlights & Unified Architecture
-
-PharmaPilot Next unifies:
-1. **Clinical UI & Design System**: Left-side vertical navigation rail (collapsed 68px, smooth 260px expanded state), Executive Navy (`#0F172A`), Clinical Teal (`#0D9488`), and High-Density Split-Pane POS billing counter.
-2. **Indian Statutory & Drug Compliance**:
-   - **CDSCO Schedule H / H1 / X / NDPS**: Compulsory patient, doctor registration, and prescription interceptor.
-   - **Multi-Batch FEFO Auto-Split**: Automatically splits sale quantities across batches strictly by First-Expiry-First-Out, with hard-blocking on expired stock.
-   - **Bio-Equivalent Salt Substitutes Drawer (`F3`)**: Instantly finds in-stock equivalent formulations with dynamic savings indicators.
-   - **Exact Integer Paise Math**: Zero floating-point rounding errors across line taxes, discounts, and round-offs.
-   - **Indian GST Engine**: Modulo-36 GSTIN verification, 50/50 CGST/SGST intra-state split vs IGST, Table 12 HSN summaries, and 1-click official GSTR-1 Portal JSON export.
-   - **Marg ERP 7-Step Migration Wizard**: Bulk Excel/CSV migration with validation preview and atomic 1-click transactional undo.
-   - **Distributor Purchases**: Stockist inward entry supporting PTR/PTS, MRP, and Indian 10+2 Free bonus schemes.
-   - **Thermal ESC/POS & A4 Printing**: 80mm receipt printer format, 58mm compact, and standard A4 GST Tax Invoice with dynamic NPCI UPI QR code.
-   - **Zero-Cost Serverless Crons**: Automated chronic condition refill scanner alerting patients (Diabetes, Cardiac, Hypertension) via WhatsApp before medicines deplete.
-
----
-
-## 📁 Application Routes
-
-| Route | Feature | Description |
-|---|---|---|
-| `/pos` | **Split-Pane Billing Counter** | Alphanumeric FTS5 medicine search, barcode wedge listener (<35ms), multi-batch FEFO auto-split, slide-over salt substitute drawer, 3-in-1 print modal with UPI QR. |
-| `/inventory` | **Stock & Expiry Radar** | Valuation @ PTR Cost and @ MRP Retail, smart units (`STRIP + TAB`), 30/60/90-day expiry filters, stock write-off modal. |
-| `/purchases` | **Distributor Invoices** | Stockist inward entry with PTR, PTS, MRP, GST slabs, and 10+2 Free bonus scheme. |
-| `/compliance` | **Statutory Drug Register** | Schedule H, H1, X, NDPS registers for drug inspector audit with 1-click CSV export and printable format. |
-| `/gst-reports` | **GST Tax Hub** | GSTR-1 outward supplies, GSTR-3B summary, Table 12 HSN summary, 1-click GSTR-1 JSON export. |
-| `/import` | **Marg Migration** | 7-step Excel / CSV migration wizard supporting Opening Stock, Medicine Master, Customer Master, Supplier Master, Doctor Master with 1-click Undo. |
-| `/accounts` | **Ledger & Cash Book** | Cash book day closing, party receivables/payables, customer credit ageing analysis (0–30, 31–60, 61–90, 90+ days). |
-
----
-
-## 🛠️ Local Development
-
-```bash
-# Clone the repository
-git clone https://github.com/Aryan-Protein-Vala/pharmapilot-next.git
-cd pharmapilot-next
-
-# Install dependencies
-npm install
-
-# Run database migration & seed sample medicines
-npx tsx src/scripts/seed.ts
-
-# Start local dev server
-npm run dev
+```sh
+npm ci
+mkdir -p data
+DATABASE_URL=file:data/store-local.db npm run dev
 ```
 
-Visit [http://localhost:3000](http://localhost:3000) to view the application.
+Open [PharmaPilot](http://127.0.0.1:3000). The app initializes an empty database at `data/store-local.db` when it first needs the database. Store Settings takes the pharmacy's actual details. Import store stock through Marg Migration or receive it through Purchases.
 
----
+A new local database starts empty. Use Store Settings to enter the pharmacy identity, then import the store’s existing stock or create the items and record actual purchases.
 
-## 🧪 Running Tests
-
-```bash
+```sh
 npm test
+npm run lint
+npm run build
+npm audit --omit=dev
 ```
-Runs comprehensive Vitest unit and property tests across:
-- Integer Paise arithmetic & Indian English amount conversion
-- GST calculation & Modulo-36 GSTIN validation
-- FEFO multi-batch allocation & expiry blocker
-- Database schema, FTS5 triggers, and chronic refill crons
 
----
+## Local medicine reference catalog
 
-## 📜 License
-MIT License. Built for Indian Retail Pharmacies.
+The local app loads `data/reference.sqlite` when present. The workspace snapshot is built from the public [Indian Medicine Dataset](https://github.com/junioralive/Indian-Medicine-Dataset), with 253,950 distinct records after exact duplicate removal. The importer maps the published brand, composition, manufacturer and pack fields and preserves the discontinued flag. It discards price. A reference product can prefill an inventory draft, where the operator enters the store’s actual units, GST and schedule.
+
+To rebuild from the downloaded source in this workspace:
+
+```sh
+npm run catalog:build -- data/indian-medicine-source.csv data/reference.sqlite \
+  "Indian Medicine Dataset · public reference snapshot" \
+  https://github.com/junioralive/Indian-Medicine-Dataset
+```
+
+The downloadable data and SQLite snapshot are local data files. They are excluded from Git and container images. See the deployment runbook for distributing a reviewed catalog independently of app releases.
+
+## Deployment
+
+See [Client rollout and deployment](DEPLOYMENT.md) for separate client instances, named access, backup and restore, and the medicine catalog setup.
+
+For the access gateway, configure `ERP_USERNAME` and `ERP_PASSWORD` and sign in as owner to create staff logins. Hosted workspaces require a persistent, isolated database. See the Vercel section of the deployment guide.

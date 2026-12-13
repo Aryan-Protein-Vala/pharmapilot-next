@@ -3,33 +3,40 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
-    "dev": "next dev -p 3000",
-    "build": "next build",
-    "start": "next start -p 3000",
-    "lint": "next lint",
+    "dev": "next dev --hostname 127.0.0.1",
+    "prebuild": "node src/scripts/prepare-vercel-catalog.mjs",
+    "build": "next build --webpack",
+    "start": "next start --hostname 127.0.0.1",
+    "lint": "tsc --noEmit",
     "test": "vitest run",
-    "db:seed": "npx tsx src/scripts/ingest-catalog.ts --demo-scale 2000",
-    "db:scale250k": "npx tsx src/scripts/ingest-catalog.ts --demo-scale 250000",
-    "db:ingest:url": "npx tsx src/scripts/ingest-catalog.ts --url default"
+    "db:backup": "node src/scripts/backup-store.mjs",
+    "catalog:build": "node src/scripts/build-reference-catalog.mjs"
   },
   "dependencies": {
-    "@libsql/client": "^0.14.0",
+    "@libsql/client": "0.18.0",
     "clsx": "^2.1.1",
+    "csv-parse": "7.0.3",
     "lucide-react": "^0.475.0",
-    "next": "14.2.24",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1",
+    "next": "16.5.1",
+    "qrcode": "1.5.4",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
     "tailwind-merge": "^3.0.1",
-    "xlsx": "^0.18.5"
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   },
   "devDependencies": {
-    "@types/node": "^22.13.4",
-    "@types/react": "^18.3.18",
-    "@types/react-dom": "^18.3.5",
+    "@types/node": "24.19.5",
+    "@types/qrcode": "1.5.6",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
     "autoprefixer": "^10.4.20",
     "postcss": "^8.5.2",
     "tailwindcss": "^3.4.17",
+    "tsx": "4.23.16",
     "typescript": "^5.7.3",
-    "vitest": "^3.0.5"
+    "vitest": "4.1.12"
+  },
+  "engines": {
+    "node": ">=24.15 <25 || >=25.9"
   }
 }

@@ -1,41 +1,20 @@
 // src/lib/db.ts — libSQL Client (Local SQLite / Turso Cloud) & Complete 25-Table Schema
 import { createClient, type Client } from '@libsql/client';
 
-import fs from 'node:fs';
 import path from 'node:path';
 
 let globalClient: Client | null = null;
 
-/**
- * Returns a libSQL client instance.
- * Supports:
- *  - Development: Local SQLite via file:pharmapilot.db (absolute path)
- *  - Vercel Serverless: Copies bundled db to /tmp/pharmapilot.db for writable SQLite
- *  - Production: Turso Cloud libSQL via TURSO_DATABASE_URL and TURSO_AUTH_TOKEN
- */
 export function getDb(): Client {
   if (!globalClient) {
-    let url = process.env.TURSO_DATABASE_URL || process.env.DATABASE_URL;
+    const url = process.env.DATABASE_URL || process.env.TURSO_DATABASE_URL ||
+      `file:${path.resolve(process.cwd(), 'pharmapilot.db')}`;
 
-    if (!url) {
-      if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) {
-        const tmpDbPath = '/tmp/pharmapilot.db';
-        const bundledDbPath = path.resolve(process.cwd(), 'pharmapilot.db');
-
-        if (!fs.existsSync(tmpDbPath)) {
-          if (fs.existsSync(bundledDbPath)) {
-            try {
-              fs.copyFileSync(bundledDbPath, tmpDbPath);
-            } catch (err) {
-              console.error('Notice: Could not copy bundled db to /tmp:', err);
-            }
-          }
-        }
-        url = `file:${tmpDbPath}`;
-      } else {
-        const localPath = path.resolve(process.cwd(), 'pharmapilot.db');
-        url = `file:${localPath}`;
-      }
+    if (process.env.VERCEL && !process.env.ERP_INSTANCE_ID) {
+      throw new Error('Set a unique ERP_INSTANCE_ID for each hosted pharmacy.');
+    }
+    if ((process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) && url.startsWith('file:')) {
+      throw new Error('A persistent remote database is required on serverless hosting.');
     }
 
     const authToken = process.env.TURSO_AUTH_TOKEN;
@@ -78,6 +57,32 @@ export const db: Client = new Proxy({} as Client, {
 
 export const SCHEMA_SQL = `
 -- PharmaPilot Complete Pharmacy ERP Schema Matching 0001_init.sql
+
+CREATE TABLE IF NOT EXISTS access_accounts (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS access_sessions (
+    token_hash TEXT PRIMARY KEY,
+    account_id TEXT REFERENCES access_accounts(id) ON DELETE CASCADE,
+    owner_fingerprint TEXT,
+    expires_at INTEGER NOT NULL,
+    CHECK ((account_id IS NULL) <> (owner_fingerprint IS NULL))
+);
+CREATE INDEX IF NOT EXISTS idx_access_sessions_account ON access_sessions(account_id);
+CREATE INDEX IF NOT EXISTS idx_access_sessions_expiry ON access_sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS access_attempts (
+    key TEXT PRIMARY KEY,
+    until_at INTEGER NOT NULL,
+    count INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_access_attempts_expiry ON access_attempts(until_at);
 
 CREATE TABLE IF NOT EXISTS shop_profile (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -145,6 +150,7 @@ CREATE INDEX IF NOT EXISTS idx_items_manufacturer ON items(manufacturer_id);
 CREATE INDEX IF NOT EXISTS idx_items_schedule ON items(schedule);
 CREATE INDEX IF NOT EXISTS idx_items_barcode ON items(barcode);
 CREATE INDEX IF NOT EXISTS idx_items_active ON items(is_active);
+CREATE INDEX IF NOT EXISTS idx_items_composition ON items(generic_name COLLATE NOCASE);
 
 -- FTS5 Virtual Table on items(name, generic_name, barcode) kept in sync by triggers
 CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(

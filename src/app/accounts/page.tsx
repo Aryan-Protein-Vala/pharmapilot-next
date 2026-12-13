@@ -1,5 +1,6 @@
 "use client";
 
+import { indiaDate } from "@/lib/dates";
 import React, { useState, useEffect } from "react";
 import {
   FileSpreadsheet,
@@ -27,6 +28,7 @@ import {
   TrendingDown,
   TrendingUp,
 } from "lucide-react";
+import { useStoreProfile } from "@/components/layout/AppShell";
 import { useToast } from "@/components/ui/Toast";
 import { formatINR, rupeesToPaise, paiseToRupeesStr } from "@/lib/money";
 import { AddCustomerModal } from "@/components/pos/AddCustomerModal";
@@ -131,6 +133,7 @@ interface DayClosingData {
 }
 
 export default function AccountsPage() {
+  const store = useStoreProfile();
   const { success, error, warning, info } = useToast();
 
   const [activeTab, setActiveTab] = useState<
@@ -164,7 +167,7 @@ export default function AccountsPage() {
   const [showReceiptModal, setShowReceiptModal] = useState(false);
 
   // Day Closing State
-  const [closingDate, setClosingDate] = useState(new Date().toISOString().slice(0, 10));
+  const [closingDate, setClosingDate] = useState(indiaDate());
   const [closingData, setClosingData] = useState<DayClosingData | null>(null);
   const [closingLoading, setClosingLoading] = useState(false);
   const [physicalCashRupees, setPhysicalCashRupees] = useState("");
@@ -173,7 +176,7 @@ export default function AccountsPage() {
   const [closingPrintRecord, setClosingPrintRecord] = useState<any | null>(null);
 
   // Expense form state
-  const [expenseDate, setExpenseDate] = useState(new Date().toISOString().slice(0, 10));
+  const [expenseDate, setExpenseDate] = useState(indiaDate());
   const [expenseCategory, setExpenseCategory] = useState("Shop Rent");
   const [expenseAmount, setExpenseAmount] = useState("");
   const [expenseMode, setExpenseMode] = useState("cash");
@@ -1726,8 +1729,8 @@ export default function AccountsPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs">
           <div className="w-full max-w-sm rounded-xl bg-white p-5 shadow-2xl border border-slate-200 text-slate-900 font-sans">
             <div className="text-center pb-3 border-b border-dashed border-slate-300">
-              <h3 className="text-sm font-bold tracking-tight uppercase">PharmaPilot Wellness Pharmacy</h3>
-              <p className="text-[10px] text-slate-500">Retail Chemist & Druggist · GSTIN: 29AABCU9603R1ZM</p>
+              <h3 className="text-sm font-bold tracking-tight uppercase">{store?.name || "PharmaPilot"}</h3>
+              <p className="text-[10px] text-slate-500">{store?.gstin ? `GSTIN: ${store.gstin}` : store?.address}</p>
               <div className="mt-1 inline-block px-2 py-0.5 rounded bg-slate-100 text-[10px] font-mono font-bold uppercase">
                 Official Cash / Udhar Receipt
               </div>
@@ -1801,7 +1804,7 @@ export default function AccountsPage() {
                 <h3 className="text-base font-bold tracking-tight uppercase">
                   Daily Counter Galla Closing Certificate
                 </h3>
-                <p className="text-xs text-slate-500">PharmaPilot Wellness Pharmacy · Day-End Audit</p>
+                <p className="text-xs text-slate-500">{store?.name || "PharmaPilot"} · Day-End Audit</p>
               </div>
               <button
                 onClick={() => setClosingPrintRecord(null)}

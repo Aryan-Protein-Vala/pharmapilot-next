@@ -106,3 +106,9 @@ export function daysUntilExpiry(isoExpiryDate: string, asOfIsoDate: string): num
   const refMs = new Date(asOfIsoDate.slice(0, 10) + 'T00:00:00Z').getTime();
   return Math.floor((expMs - refMs) / (1000 * 60 * 60 * 24));
 }
+
+const indiaCalendarDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' });
+
+export function indiaDate(date = new Date()): string {
+  return indiaCalendarDate.format(date);
+}

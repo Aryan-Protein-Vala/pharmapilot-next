@@ -1,7 +1,8 @@
+import { indiaDate } from "@/lib/dates";
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { createClient } from '@libsql/client';
 import { initDatabase, closeDb, getDb } from '@/lib/db';
-import { seedDatabase } from '@/lib/seed';
+import { seedDatabase } from './fixtures/seed';
 import {
   getCustomerKhataLedger,
   recordCustomerPayment,
@@ -64,7 +65,7 @@ describe('1. Customer Khata / Udhar Ledger (Credit Book)', () => {
   });
 
   it('records customer credit sale and updates outstanding balance in ledger', async () => {
-    const todayIso = new Date().toISOString().slice(0, 10);
+    const todayIso = indiaDate();
     // Create a credit sale for Ramesh
     const saleResult = await commitSaleInvoice({
       customerId: 'party_patient_ramesh',
@@ -161,7 +162,7 @@ describe('1. Customer Khata / Udhar Ledger (Credit Book)', () => {
 
 describe('2. Daily Counter Cash Closing (Galla Count / Day End Close)', () => {
   it('calculates collections summary: Cash Sales, UPI, Card, Credit, Khata Receipts, Expenses', async () => {
-    const todayIso = new Date().toISOString().slice(0, 10);
+    const todayIso = indiaDate();
 
     // Create a cash sale
     await commitSaleInvoice({
@@ -199,7 +200,7 @@ describe('2. Daily Counter Cash Closing (Galla Count / Day End Close)', () => {
   });
 
   it('saves day closing and calculates accurate discrepancy (Exact Match, Shortage, Excess)', async () => {
-    const todayIso = new Date().toISOString().slice(0, 10);
+    const todayIso = indiaDate();
     const summary = await getDayClosingSummary(todayIso);
     const expected = summary.expectedCashPaise;
 
@@ -236,7 +237,7 @@ describe('2. Daily Counter Cash Closing (Galla Count / Day End Close)', () => {
   });
 
   it('handles GET and POST on /api/accounts/day-closing endpoint', async () => {
-    const todayIso = new Date().toISOString().slice(0, 10);
+    const todayIso = indiaDate();
 
     // GET
     const reqGet = new Request(`http://localhost:3000/api/accounts/day-closing?date=${todayIso}`);

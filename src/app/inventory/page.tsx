@@ -1,5 +1,7 @@
 "use client";
 
+import { indiaDate } from "@/lib/dates";
+import Link from "next/link";
 import React, { useState, useEffect, useMemo } from "react";
 import {
   Package,
@@ -178,7 +180,10 @@ export default function InventoryPage() {
   const [newMedGeneric, setNewMedGeneric] = useState("");
   const [newMedManufacturer, setNewMedManufacturer] = useState("");
   const [newMedHsn, setNewMedHsn] = useState("3004");
-  const [newMedSchedule, setNewMedSchedule] = useState<"none" | "H" | "H1" | "X" | "NDPS" | "OTC">("none");
+  const [newMedSchedule, setNewMedSchedule] = useState<"" | "none" | "H" | "H1" | "X" | "NDPS" | "OTC">("none");
+  const [newMedGst, setNewMedGst] = useState("12");
+  const [referencePack, setReferencePack] = useState<string | null>(null);
+  const [referenceError, setReferenceError] = useState("");
   const [newMedBaseUnit, setNewMedBaseUnit] = useState("TAB");
   const [newMedPackSize, setNewMedPackSize] = useState("10");
   const [newMedPackUnit, setNewMedPackUnit] = useState("STRIP");
@@ -209,6 +214,7 @@ export default function InventoryPage() {
   const [editMedGeneric, setEditMedGeneric] = useState("");
   const [editMedRack, setEditMedRack] = useState("");
   const [editMedHsn, setEditMedHsn] = useState("");
+  const [editMedGst, setEditMedGst] = useState("");
   const [editMedReorderLevel, setEditMedReorderLevel] = useState("");
   const [editMedReorderQty, setEditMedReorderQty] = useState("");
   const [editMedSchedule, setEditMedSchedule] = useState<"none" | "H" | "H1" | "X" | "NDPS" | "OTC">("none");
@@ -285,6 +291,58 @@ export default function InventoryPage() {
     fetchShortbook();
   }, []);
 
+  useEffect(() => {
+    const id = new URLSearchParams(window.location.search).get("reference");
+    if (!id) return;
+    const controller = new AbortController();
+
+    async function loadReference() {
+      try {
+        const response = await fetch(`/api/catalog?id=${encodeURIComponent(id!)}`, { signal: controller.signal });
+        const { product } = await response.json();
+        if (controller.signal.aborted) return;
+        if (!response.ok || !product || product.status === "discontinued") {
+          throw new Error("That reference product is unavailable for setup.");
+        }
+        setNewMedName(product.name);
+        setNewMedGeneric(product.composition ?? "");
+        setNewMedManufacturer(product.manufacturer ?? "");
+        setNewMedBarcode(product.barcode ?? "");
+        setReferencePack(product.pack ?? "");
+        setNewMedHsn("");
+        setNewMedGst("");
+        setNewMedSchedule("");
+        setNewMedBaseUnit("");
+        setNewMedPackUnit("");
+        setNewMedPackSize("");
+        setIncludeInitialBatch(false);
+        setShowAddMedicineModal(true);
+      } catch (cause) {
+        if (!controller.signal.aborted) setReferenceError((cause as Error).message);
+      }
+    }
+
+    void loadReference();
+    return () => controller.abort();
+  }, []);
+
+  function closeMedicineForm() {
+    setShowAddMedicineModal(false);
+    if (referencePack === null) return;
+    setReferencePack(null);
+    setNewMedName("");
+    setNewMedGeneric("");
+    setNewMedManufacturer("");
+    setNewMedBarcode("");
+    setNewMedHsn("3004");
+    setNewMedGst("12");
+    setNewMedSchedule("none");
+    setNewMedBaseUnit("TAB");
+    setNewMedPackUnit("STRIP");
+    setNewMedPackSize("10");
+    window.history.replaceState(null, "", "/inventory");
+  }
+
   // Row Expand Toggle
   const toggleExpandItem = (itemId: string) => {
     setExpandedItemIds((prev) => {
@@ -346,8 +404,8 @@ export default function InventoryPage() {
   // Add Medicine Master Submission
   const handleAddMedicineSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newMedName.trim()) {
-      warning("Required Field", "Medicine name is required.");
+    if (!newMedName.trim() || !newMedSchedule || !newMedBaseUnit || !newMedPackUnit.trim() || newMedGst === "") {
+      warning("Required fields", "Enter the medicine name, schedule, units, and GST percentage.");
       return;
     }
 
@@ -359,13 +417,14 @@ export default function InventoryPage() {
         manufacturerName: newMedManufacturer.trim(),
         hsnCode: newMedHsn.trim() || "3004",
         schedule: newMedSchedule,
+        gstRateBp: Math.round(Number(newMedGst) * 100),
         baseUnit: newMedBaseUnit.trim() || "TAB",
         packSize: parseInt(newMedPackSize, 10) || 1,
         packUnit: newMedPackUnit.trim() || (parseInt(newMedPackSize, 10) > 1 ? "STRIP" : "TAB"),
         rackLocation: newMedRack.trim().toUpperCase(),
         barcode: newMedBarcode.trim(),
-        reorderLevel: parseInt(newMedReorderLevel, 10) || 20,
-        reorderQty: parseInt(newMedReorderQty, 10) || 100,
+        reorderLevel: Number(newMedReorderLevel),
+        reorderQty: Number(newMedReorderQty),
       };
 
       if (includeInitialBatch && newBatchNo.trim() && newBatchExpiry.trim()) {
@@ -390,7 +449,7 @@ export default function InventoryPage() {
       }
 
       success("Medicine Created", `Master formulation "${newMedName}" added to catalog.`);
-      setShowAddMedicineModal(false);
+      closeMedicineForm();
       // Reset form
       setNewMedName("");
       setNewMedGeneric("");
@@ -404,7 +463,9 @@ export default function InventoryPage() {
       setNewBatchPtr("");
       setNewBatchQty("");
 
-      fetchInventory();
+      setSearchQuery(newMedName);
+      setCurrentPage(1);
+      fetchInventory(newMedName, 1);
       fetchShortbook();
     } catch (err: any) {
       error("Error", err.message || "Failed to add medicine.");
@@ -484,6 +545,7 @@ export default function InventoryPage() {
           genericName: editMedGeneric.trim(),
           rackLocation: editMedRack.trim().toUpperCase(),
           hsnCode: editMedHsn.trim(),
+          gstRateBp: Math.round(Number(editMedGst) * 100),
           schedule: editMedSchedule,
           reorderLevel: parseInt(editMedReorderLevel, 10) || 0,
           reorderQty: parseInt(editMedReorderQty, 10) || 0,
@@ -727,7 +789,7 @@ export default function InventoryPage() {
             distributorPhone: "",
             notes: "Catalog stock fell below reorder threshold",
             isAuto: true,
-            dateAdded: new Date().toISOString().slice(0, 10),
+            dateAdded: indiaDate(),
           });
         }
       }
@@ -1067,6 +1129,7 @@ export default function InventoryPage() {
                                 setEditMedGeneric(item.genericName);
                                 setEditMedRack(item.rackLocation);
                                 setEditMedHsn(item.hsnCode || "3004");
+                                setEditMedGst(String((item.gstRateBp ?? 1200) / 100));
                                 setEditMedReorderLevel(String(item.reorderLevel));
                                 setEditMedReorderQty(String(item.reorderQty));
                                 setEditMedSchedule((item.schedule as any) || "none");
@@ -1551,30 +1614,40 @@ export default function InventoryPage() {
       {/* ---------------------------------------------------------------------- */}
       {/* MODAL 1: ADD MEDICINE MASTER */}
       {/* ---------------------------------------------------------------------- */}
+      {referenceError && <p role="alert" className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+        {referenceError} <Link href="/catalog" className="font-semibold underline">Return to the medicine catalog</Link>
+      </p>}
       {showAddMedicineModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-navy-950/50 backdrop-blur-sm p-4 overflow-y-auto">
+        <div role="dialog" aria-modal="true" aria-labelledby="new-medicine-title" className="fixed inset-0 z-50 flex items-center justify-center bg-navy-950/50 backdrop-blur-sm p-4 overflow-y-auto">
           <div className="w-full max-w-lg rounded-lg bg-white dark:bg-navy-900 shadow-xl border border-slate-200 dark:border-navy-700 p-5 my-8">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-navy-800">
               <div className="flex items-center gap-2">
                 <Package className="w-4 h-4 text-teal-600" />
-                <h3 className="font-bold text-sm text-navy-900 dark:text-slate-100">
-                  New Medicine Master Formulation
+                <h3 id="new-medicine-title" className="font-semibold text-base text-navy-900 dark:text-slate-100">
+                  Add store medicine
                 </h3>
               </div>
-              <button onClick={() => setShowAddMedicineModal(false)} className="text-slate-400 hover:text-slate-600">
+              <button aria-label="Close medicine form" onClick={closeMedicineForm} className="text-slate-400 hover:text-slate-600">
                 <X className="w-4 h-4" />
               </button>
             </div>
 
             <form onSubmit={handleAddMedicineSubmit} className="space-y-3 mt-4 text-xs">
+              {referencePack !== null && (
+                <p className="rounded-lg border border-teal-200 bg-teal-50 p-3 text-xs leading-5 text-teal-900 dark:border-teal-800 dark:bg-teal-950 dark:text-teal-100">
+                  Brand details came from the reference catalog. Verify them and enter the store’s tax, drug schedule, and selling units.
+                  {referencePack && <> Reference pack: <strong>{referencePack}</strong>.</>}
+                </p>
+              )}
               <div>
-                <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                <label htmlFor="medicine-name" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Medicine Name * (e.g. Augmentin 625 Duo Tablet)
                 </label>
                 <input
                   type="text"
                   required
-                  value={newMedName}
+                  id="medicine-name"
+                    value={newMedName}
                   onChange={(e) => setNewMedName(e.target.value)}
                   placeholder="Brand / Commercial Name"
                   className="w-full h-8 px-2.5 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800"
@@ -1582,12 +1655,13 @@ export default function InventoryPage() {
               </div>
 
               <div>
-                <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                <label htmlFor="medicine-composition" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Generic Composition / Active Salts
                 </label>
                 <input
                   type="text"
-                  value={newMedGeneric}
+                  id="medicine-composition"
+                    value={newMedGeneric}
                   onChange={(e) => setNewMedGeneric(e.target.value)}
                   placeholder="e.g. Amoxicillin 500mg + Clavulanic Acid 125mg"
                   className="w-full h-8 px-2.5 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800"
@@ -1596,11 +1670,12 @@ export default function InventoryPage() {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="medicine-maker" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Manufacturer / Company
                   </label>
                   <input
                     type="text"
+                    id="medicine-maker"
                     value={newMedManufacturer}
                     onChange={(e) => setNewMedManufacturer(e.target.value)}
                     placeholder="e.g. GlaxoSmithKline"
@@ -1608,11 +1683,14 @@ export default function InventoryPage() {
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="medicine-hsn" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     HSN Code
                   </label>
                   <input
                     type="text"
+                    required
+                    pattern="[0-9]{4,8}"
+                    id="medicine-hsn"
                     value={newMedHsn}
                     onChange={(e) => setNewMedHsn(e.target.value)}
                     placeholder="3004"
@@ -1623,14 +1701,17 @@ export default function InventoryPage() {
 
               <div className="grid grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="medicine-schedule" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Schedule
                   </label>
                   <select
+                    required
+                    id="medicine-schedule"
                     value={newMedSchedule}
                     onChange={(e: any) => setNewMedSchedule(e.target.value)}
                     className="w-full h-8 px-2 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800"
                   >
+                    <option value="" disabled>Select schedule</option>
                     <option value="none">None (General)</option>
                     <option value="H">Schedule H</option>
                     <option value="H1">Schedule H1</option>
@@ -1640,14 +1721,17 @@ export default function InventoryPage() {
                   </select>
                 </div>
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="medicine-base-unit" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Base Unit
                   </label>
                   <select
+                    required
+                    id="medicine-base-unit"
                     value={newMedBaseUnit}
                     onChange={(e) => setNewMedBaseUnit(e.target.value)}
                     className="w-full h-8 px-2 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 font-mono"
                   >
+                    <option value="" disabled>Select unit</option>
                     <option value="TAB">TAB</option>
                     <option value="CAP">CAP</option>
                     <option value="ML">ML</option>
@@ -1660,11 +1744,13 @@ export default function InventoryPage() {
                   </select>
                 </div>
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="medicine-pack-size" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Pack Size (Qty)
                   </label>
                   <input
                     type="number"
+                    required min="1" step="1"
+                    id="medicine-pack-size"
                     value={newMedPackSize}
                     onChange={(e) => setNewMedPackSize(e.target.value)}
                     placeholder="10"
@@ -1712,6 +1798,24 @@ export default function InventoryPage() {
                 </div>
               </div>
 
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <label className="block font-semibold">GST rate (%)
+                  <input type="number" min="0" max="100" step="0.01" required value={newMedGst}
+                    onChange={(event) => setNewMedGst(event.target.value)}
+                    className="mt-1 h-8 w-full rounded border border-slate-200 bg-white px-2 dark:border-navy-700 dark:bg-navy-800" />
+                </label>
+                <label className="block font-semibold">Selling unit
+                  <input type="text" required value={newMedPackUnit} placeholder="STRIP, BOTTLE, BOX"
+                    onChange={(event) => setNewMedPackUnit(event.target.value)}
+                    className="mt-1 h-8 w-full rounded border border-slate-200 bg-white px-2 dark:border-navy-700 dark:bg-navy-800" />
+                </label>
+                <label className="block font-semibold">Reorder quantity
+                  <input type="number" min="0" step="1" required value={newMedReorderQty}
+                    onChange={(event) => setNewMedReorderQty(event.target.value)}
+                    className="mt-1 h-8 w-full rounded border border-slate-200 bg-white px-2 dark:border-navy-700 dark:bg-navy-800" />
+                </label>
+              </div>
+
               {/* Initial Batch Checkbox Section */}
               <div className="pt-2 border-t border-slate-200 dark:border-navy-800">
                 <label className="flex items-center gap-2 cursor-pointer font-semibold text-slate-700 dark:text-slate-300">
@@ -1728,26 +1832,28 @@ export default function InventoryPage() {
                   <div className="mt-2.5 p-3 rounded bg-slate-50 dark:bg-navy-800/80 border border-slate-200 dark:border-navy-700 space-y-2.5">
                     <div className="grid grid-cols-2 gap-2.5">
                       <div>
-                        <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">
+                        <label htmlFor="opening-batch" className="block text-[10px] font-semibold text-slate-500 mb-0.5">
                           Batch No *
                         </label>
                         <input
                           type="text"
                           required={includeInitialBatch}
-                          value={newBatchNo}
+                          id="opening-batch"
+                    value={newBatchNo}
                           onChange={(e) => setNewBatchNo(e.target.value)}
                           placeholder="e.g. B25K01"
                           className="w-full h-7 px-2 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-900 font-mono"
                         />
                       </div>
                       <div>
-                        <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">
+                        <label htmlFor="opening-expiry" className="block text-[10px] font-semibold text-slate-500 mb-0.5">
                           Expiry Date * (MM/YY or YYYY-MM-DD)
                         </label>
                         <input
                           type="text"
                           required={includeInitialBatch}
-                          value={newBatchExpiry}
+                          id="opening-expiry"
+                    value={newBatchExpiry}
                           onChange={(e) => setNewBatchExpiry(e.target.value)}
                           placeholder="06/28"
                           className="w-full h-7 px-2 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-900 font-mono"
@@ -1757,40 +1863,43 @@ export default function InventoryPage() {
 
                     <div className="grid grid-cols-3 gap-2.5">
                       <div>
-                        <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">
+                        <label htmlFor="opening-mrp" className="block text-[10px] font-semibold text-slate-500 mb-0.5">
                           MRP (₹) *
                         </label>
                         <input
                           type="number"
                           step="0.01"
                           required={includeInitialBatch}
-                          value={newBatchMrp}
+                          id="opening-mrp"
+                    value={newBatchMrp}
                           onChange={(e) => setNewBatchMrp(e.target.value)}
                           placeholder="120.00"
                           className="w-full h-7 px-2 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-900 font-mono"
                         />
                       </div>
                       <div>
-                        <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">
+                        <label htmlFor="opening-ptr" className="block text-[10px] font-semibold text-slate-500 mb-0.5">
                           PTR (₹) *
                         </label>
                         <input
                           type="number"
                           step="0.01"
                           required={includeInitialBatch}
-                          value={newBatchPtr}
+                          id="opening-ptr"
+                    value={newBatchPtr}
                           onChange={(e) => setNewBatchPtr(e.target.value)}
                           placeholder="85.50"
                           className="w-full h-7 px-2 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-900 font-mono"
                         />
                       </div>
                       <div>
-                        <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">
+                        <label htmlFor="opening-qty" className="block text-[10px] font-semibold text-slate-500 mb-0.5">
                           Opening Qty ({newMedBaseUnit})
                         </label>
                         <input
                           type="number"
-                          value={newBatchQty}
+                          id="opening-qty"
+                    value={newBatchQty}
                           onChange={(e) => setNewBatchQty(e.target.value)}
                           placeholder="100"
                           className="w-full h-7 px-2 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-900 font-mono"
@@ -1804,7 +1913,7 @@ export default function InventoryPage() {
               <div className="flex justify-end gap-2 pt-3 border-t border-slate-200 dark:border-navy-800">
                 <button
                   type="button"
-                  onClick={() => setShowAddMedicineModal(false)}
+                  onClick={closeMedicineForm}
                   className="px-3 py-1.5 rounded border border-slate-200 dark:border-navy-700 text-slate-600 dark:text-slate-300"
                 >
                   Cancel
@@ -1814,7 +1923,7 @@ export default function InventoryPage() {
                   disabled={submittingNewMed}
                   className="px-4 py-1.5 rounded bg-teal-600 hover:bg-teal-700 text-white font-semibold disabled:opacity-50"
                 >
-                  Save Formulation
+                  Save medicine
                 </button>
               </div>
             </form>
@@ -2099,6 +2208,12 @@ export default function InventoryPage() {
                   />
                 </div>
               </div>
+
+              <label className="block font-semibold text-slate-700 dark:text-slate-300">GST rate (%)
+                <input type="number" min="0" max="100" step="0.01" required value={editMedGst}
+                  onChange={(event) => setEditMedGst(event.target.value)}
+                  className="mt-1 h-8 w-full rounded border border-slate-200 px-2 dark:border-navy-700 dark:bg-navy-800" />
+              </label>
 
               <div className="flex justify-end gap-2 pt-3 border-t border-slate-200 dark:border-navy-800">
                 <button

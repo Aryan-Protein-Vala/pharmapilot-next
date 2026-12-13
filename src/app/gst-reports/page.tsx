@@ -1,5 +1,6 @@
 "use client";
 
+import { indiaDate } from "@/lib/dates";
 import React, { useState, useEffect } from "react";
 import {
   FileCheck,
@@ -70,8 +71,8 @@ export default function GstReportsPage() {
   }, []);
 
   const exportGstr1Json = () => {
-    if (!data?.gstr1Payload) {
-      error("Export Failed", "No GSTR-1 data available to export.");
+    if (!data?.shop?.gstin || !data.gstr1Payload) {
+      error("Export Failed", "Save a GSTIN in Store Settings before exporting.");
       return;
     }
     const jsonStr = JSON.stringify(data.gstr1Payload, null, 2);
@@ -79,12 +80,12 @@ export default function GstReportsPage() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `GSTR1_Return_${data.shop.gstin || "PHARMA"}_${new Date().toISOString().slice(0, 10)}.json`;
+    link.download = `GSTR1_Return_${data.shop.gstin || "PHARMA"}_${indiaDate()}.json`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
-    success("JSON Exported", "Official GST Portal GSTR-1 JSON downloaded successfully.");
+    success("JSON Exported", "Working JSON downloaded for review before filing.");
   };
 
   return (
@@ -97,7 +98,7 @@ export default function GstReportsPage() {
               GST Tax Hub & Statutory Returns
             </h2>
             <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold bg-teal-50 text-teal-700 dark:bg-teal-950/60 dark:text-teal-300 border border-teal-200 dark:border-teal-800">
-              GSTIN: {data?.shop?.gstin || "Active"}
+              GSTIN: {data?.shop?.gstin || "Unconfigured"}
             </span>
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">

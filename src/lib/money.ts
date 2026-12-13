@@ -85,7 +85,7 @@ export function formatINR(paise: Paise, includeSymbol = true): string {
 export function roundInvoicePaise(exactTotalPaise: Paise): { roundedTotalPaise: Paise; roundOffPaise: Paise } {
   assertIntegerPaise(exactTotalPaise);
   const remainder = ((exactTotalPaise % 100) + 100) % 100;
-  const roundOffPaise = remainder >= 50 ? (100 - remainder) : -remainder;
+  const roundOffPaise = remainder >= 50 ? 100 - remainder : 0 - remainder;
   return {
     roundedTotalPaise: exactTotalPaise + roundOffPaise,
     roundOffPaise,

@@ -1,0 +1,13 @@
+.git
+.next
+.vercel
+.verification
+node_modules
+data
+.env*
+**/*.db*
+**/*.sqlite*
+**/*.log
+**/*.tsbuildinfo
+
+tests

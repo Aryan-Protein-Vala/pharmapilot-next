@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getPurchaseReturnsList, processPurchaseReturn } from '@/lib/db-service';
+import { getPurchaseReturnsList, processPurchaseReturn, isStoreConfigured } from '@/lib/db-service';
 
 export const dynamic = 'force-dynamic';
 
@@ -19,6 +19,10 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   try {
+    if (!await isStoreConfigured()) {
+      return NextResponse.json({ error: 'Complete the pharmacy identity in Store Settings before posting a document.' }, { status: 409 });
+    }
+
     const body = await request.json();
     if (!body.supplierId) {
       return NextResponse.json({ error: 'Supplier ID is required' }, { status: 400 });

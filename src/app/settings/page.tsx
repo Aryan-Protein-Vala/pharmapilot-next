@@ -29,7 +29,7 @@ export default function SettingsPage() {
   const [phone, setPhone] = useState("");
   const [email, setEmail] = useState("");
   const [address, setAddress] = useState("");
-  const [stateCode, setStateCode] = useState("29");
+  const [stateCode, setStateCode] = useState("");
   const [gstin, setGstin] = useState("");
   const [dl1, setDl1] = useState("");
   const [dl2, setDl2] = useState("");
@@ -49,13 +49,13 @@ export default function SettingsPage() {
         setPhone(p.phone || "");
         setEmail(p.email || "");
         setAddress(p.address || "");
-        setStateCode(p.state_code || "29");
+        setStateCode(p.state_code || "");
         setGstin(p.gstin || "");
         setDl1(p.drug_license_no_1 || "");
         setDl2(p.drug_license_no_2 || "");
         setPharmacistName(p.pharmacist_name || "");
         setPharmacistRegNo(p.pharmacist_reg_no || "");
-        setAdminName(u.name || "Admin Pharmacist");
+        setAdminName(u.name || "");
       }
     } catch (err: any) {
       error("Error", "Failed to load store settings");
@@ -85,7 +85,7 @@ export default function SettingsPage() {
           phone: phone.trim(),
           email: email.trim(),
           address: address.trim(),
-          stateCode: stateCode.trim(),
+          stateCode: stateCode.trim() || gstin.trim().slice(0, 2),
           gstin: gstin.trim().toUpperCase(),
           drugLicenseNo1: dl1.trim().toUpperCase(),
           drugLicenseNo2: dl2.trim().toUpperCase(),
@@ -127,9 +127,7 @@ export default function SettingsPage() {
             <h1 className="text-xl font-bold tracking-tight text-navy-900 dark:text-slate-100">
               Pharmacy & Store Settings
             </h1>
-            <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold bg-teal-50 text-teal-700 dark:bg-teal-950/60 dark:text-teal-300 border border-teal-200 dark:border-teal-800">
-              CDSCO Compliant
-            </span>
+
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
             Configure your pharmacy name, Form 20B/21B drug license numbers, GSTIN, and pharmacist credentials. All changes reflect instantly on bills and reports.
@@ -137,7 +135,8 @@ export default function SettingsPage() {
         </div>
 
         <button
-          onClick={handleSave}
+          type="submit"
+          form="store-settings-form"
           disabled={saving}
           className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-md bg-teal-600 hover:bg-teal-700 text-white shadow-sm transition-colors"
         >
@@ -150,7 +149,7 @@ export default function SettingsPage() {
         </button>
       </div>
 
-      <form onSubmit={handleSave} className="space-y-6">
+      <form id="store-settings-form" onSubmit={handleSave} className="space-y-6">
         {/* Section 1: Pharmacy Identity */}
         <div className="rounded-lg border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 p-5 shadow-sm space-y-4">
           <div className="flex items-center gap-2 pb-2 border-b border-slate-100 dark:border-navy-700">
@@ -249,7 +248,7 @@ export default function SettingsPage() {
                 required
                 value={dl1}
                 onChange={(e) => setDl1(e.target.value)}
-                placeholder="KA-B2-192842"
+                placeholder="Drug licence number"
                 className="w-full h-9 px-3 rounded-md border border-slate-200 dark:border-navy-700 bg-slate-50 dark:bg-navy-900 text-slate-900 dark:text-slate-100 font-mono font-medium focus:outline-none focus:border-teal-500 uppercase"
               />
               <span className="text-[10px] text-slate-400">Retail allopathic license</span>
@@ -263,7 +262,7 @@ export default function SettingsPage() {
                 type="text"
                 value={dl2}
                 onChange={(e) => setDl2(e.target.value)}
-                placeholder="KA-B3-192843"
+                placeholder="Drug licence number"
                 className="w-full h-9 px-3 rounded-md border border-slate-200 dark:border-navy-700 bg-slate-50 dark:bg-navy-900 text-slate-900 dark:text-slate-100 font-mono font-medium focus:outline-none focus:border-teal-500 uppercase"
               />
               <span className="text-[10px] text-slate-400">Schedule C & C1 drugs</span>
@@ -271,18 +270,21 @@ export default function SettingsPage() {
 
             <div className="space-y-1">
               <label className="font-semibold text-slate-700 dark:text-slate-300">
-                GSTIN (15-Digit GST Number) *
+                GSTIN (if registered)
               </label>
               <input
                 type="text"
-                required
                 maxLength={15}
                 value={gstin}
                 onChange={(e) => setGstin(e.target.value)}
-                placeholder="29AABCU9603R1ZM"
+                placeholder="15-character GSTIN"
                 className="w-full h-9 px-3 rounded-md border border-slate-200 dark:border-navy-700 bg-slate-50 dark:bg-navy-900 text-slate-900 dark:text-slate-100 font-mono font-medium focus:outline-none focus:border-teal-500 uppercase"
               />
-              <span className="text-[10px] text-slate-400">State Code: {gstin.slice(0, 2) || stateCode}</span>
+              <label htmlFor="store-state" className="block pt-2 font-semibold text-slate-700 dark:text-slate-300">Two-digit GST state code</label>
+              <input id="store-state" inputMode="numeric" pattern="[0-9]{2}" maxLength={2}
+                value={stateCode} onChange={(event) => setStateCode(event.target.value)}
+                placeholder={gstin.slice(0, 2) || "Enter state code"}
+                className="h-9 w-full rounded-md border border-slate-200 px-3 dark:border-navy-700 dark:bg-navy-900" />
             </div>
           </div>
         </div>
@@ -306,7 +308,7 @@ export default function SettingsPage() {
                 required
                 value={pharmacistName}
                 onChange={(e) => setPharmacistName(e.target.value)}
-                placeholder="Vikas Sharma"
+                placeholder="Registered pharmacist"
                 className="w-full h-9 px-3 rounded-md border border-slate-200 dark:border-navy-700 bg-slate-50 dark:bg-navy-900 text-slate-900 dark:text-slate-100 font-medium focus:outline-none focus:border-teal-500"
               />
               <span className="text-[10px] text-slate-400">Name on Pharmacy Council Register</span>
@@ -335,7 +337,7 @@ export default function SettingsPage() {
                 type="text"
                 value={adminName}
                 onChange={(e) => setAdminName(e.target.value)}
-                placeholder="Aryan Sharma"
+                placeholder="Owner or operator name"
                 className="w-full h-9 px-3 rounded-md border border-slate-200 dark:border-navy-700 bg-slate-50 dark:bg-navy-900 text-slate-900 dark:text-slate-100 font-medium focus:outline-none focus:border-teal-500"
               />
               <span className="text-[10px] text-slate-400">Primary billing operator name</span>

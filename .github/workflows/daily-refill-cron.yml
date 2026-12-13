@@ -1,43 +1,25 @@
-name: Daily Refill Alert Cron
+name: Daily refill scan
 
 on:
   schedule:
-    # Runs daily at 04:00 UTC (09:30 AM IST) - Free background automation
     - cron: '0 4 * * *'
   workflow_dispatch:
-    inputs:
-      target_url:
-        description: 'Target Deployment URL (defaults to VERCEL_PROJECT_URL secret or prod URL)'
-        required: false
-        default: 'https://pharmapilot.vercel.app'
 
 jobs:
-  ping-refills-cron:
-    name: Ping Chronic Refills Endpoint
+  refill-scan:
     runs-on: ubuntu-latest
+    permissions: {}
+    env:
+      CRON_SECRET: ${{ secrets.CRON_SECRET }}
+      BASE_URL: ${{ vars.ERP_REFILL_BASE_URL }}
     steps:
-      - name: Trigger Refill Cron API
-        env:
-          CRON_SECRET: ${{ secrets.CRON_SECRET }}
-          BASE_URL: ${{ inputs.target_url || secrets.VERCEL_PROJECT_URL || 'https://pharmapilot.vercel.app' }}
+      - name: Run configured refill scan
         run: |
-          echo "Triggering chronic refill alert scan on: ${BASE_URL}/api/cron/refills"
-          
-          # Ping the API route with Bearer token authentication
-          HTTP_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${BASE_URL}/api/cron/refills" \
-            -H "Authorization: Bearer ${CRON_SECRET:-dev_secret}" \
-            -H "Content-Type: application/json")
-          
-          BODY=$(echo "$HTTP_RESPONSE" | sed '$d')
-          STATUS_CODE=$(echo "$HTTP_RESPONSE" | tail -n1)
-          
-          echo "HTTP Status Code: $STATUS_CODE"
-          echo "Response Body:"
-          echo "$BODY"
-          
-          if [ "$STATUS_CODE" -ne 200 ]; then
-            echo "::error::Cron execution failed with status $STATUS_CODE"
-            exit 1
+          if [ -z "$BASE_URL" ] || [ -z "$CRON_SECRET" ]; then
+            echo "Refill scan is disabled."
+            exit 0
           fi
-          
-          echo "Refill cron executed successfully!"
+          curl --proto '=https' --silent --show-error --fail \
+            --max-time 60 --output /dev/null --request POST \
+            --header "Authorization: Bearer $CRON_SECRET" \
+            "${BASE_URL%/}/api/cron/refills"

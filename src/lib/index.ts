@@ -7,6 +7,5 @@ export * from './units';
 export * from './compliance';
 export * from './dates';
 export * from './db';
-export * from './seed';
 export * from './qr';
 

@@ -1004,7 +1004,7 @@ export function SalesReturnModal({
               {/* Pharmacy Title */}
               <div className="text-center pb-3 border-b border-slate-300">
                 <h2 className="text-sm font-bold tracking-tight uppercase">
-                  {creditNoteReceipt.shop?.name || "PharmaPilot Wellness Pharmacy"}
+                  {creditNoteReceipt.shop?.name || "PharmaPilot"}
                 </h2>
                 <div className="text-[10px] text-slate-600">
                   {creditNoteReceipt.shop?.address}

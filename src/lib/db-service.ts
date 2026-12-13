@@ -1,15 +1,69 @@
 // src/lib/db-service.ts — Domain Database Service for PharmaPilot Next
 import { getDb, initDatabase } from './db';
-import { seedDatabase } from './seed';
-import { computeLineTax, summarizeInvoiceTax } from './gst';
+import { computeLineTax, summarizeInvoiceTax, validateGSTIN } from './gst';
 import { allocateFEFO } from './fefo';
 import { validatePrescriptionCompliance, isRestrictedSchedule } from './compliance';
-import { isBatchExpired, daysUntilExpiry, parseExpiryInput } from './dates';
+import { indiaDate, isBatchExpired, daysUntilExpiry, parseExpiryInput } from './dates';
+import { parsePackString } from './units';
+import { createHash, randomUUID } from 'node:crypto';
 import { rupeesToPaise, formatINR, paiseToRupeesStr } from './money';
-import type { Client } from '@libsql/client';
+import { hasStoreIdentity } from './store-profile';
+import type { Client, Transaction } from '@libsql/client';
+
+let initializedClient: Client | undefined;
+let ready: Promise<void> | undefined;
 
 export async function ensureDbReady(): Promise<Client> {
-  return getDb();
+  const db = getDb();
+  if (initializedClient !== db || !ready) {
+    initializedClient = db;
+    ready = (async () => {
+      const instance = process.env.ERP_INSTANCE_ID;
+      if (instance && !/^[a-z0-9][a-z0-9-]{2,62}$/.test(instance)) throw new Error('Invalid ERP_INSTANCE_ID.');
+      if (process.env.VERCEL) {
+        const { rows } = await db.execute("SELECT name FROM sqlite_schema WHERE name IN ('settings', 'items', 'sales_invoices', 'parties', 'shop_profile') AND type = 'table'");
+        const tables = new Set(rows.map((row) => row.name));
+        const deploymentId = tables.has('settings')
+          ? (await db.execute("SELECT value FROM settings WHERE key = 'deployment_instance_id'")).rows[0]?.value
+          : null;
+        if (deploymentId && deploymentId !== instance) throw new Error('The store database belongs to a different deployment.');
+        if (!deploymentId) {
+          for (const table of ['items', 'sales_invoices', 'parties', 'shop_profile']) {
+            if (tables.has(table) && (await db.execute(`SELECT 1 FROM ${table} LIMIT 1`)).rows.length) {
+              throw new Error('Use a fresh database for a new hosted workspace.');
+            }
+          }
+        }
+      }
+      await initDatabase(db);
+      if (!instance) return;
+      await db.execute({
+        sql: "INSERT OR IGNORE INTO settings (key, value) VALUES ('deployment_instance_id', ?)",
+        args: [instance],
+      });
+      const configured = await db.execute("SELECT value FROM settings WHERE key = 'deployment_instance_id'");
+      if (configured.rows[0]?.value !== instance) {
+        throw new Error('The store database belongs to a different deployment.');
+      }
+    })().catch((error) => {
+      ready = undefined;
+      throw error;
+    });
+  }
+  await ready;
+  return db;
+}
+
+async function writeTransaction<T>(work: (transaction: Transaction) => Promise<T>): Promise<T> {
+  const db = await ensureDbReady();
+  const transaction = await db.transaction('write');
+  try {
+    const result = await work(transaction);
+    await transaction.commit();
+    return result;
+  } finally {
+    transaction.close();
+  }
 }
 
 // ----------------------------------------------------------------------------
@@ -17,7 +71,7 @@ export async function ensureDbReady(): Promise<Client> {
 // ----------------------------------------------------------------------------
 export async function getDashboardMetrics() {
   const db = await ensureDbReady();
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = indiaDate();
 
   // Execute all independent KPI queries concurrently in parallel
   const [
@@ -258,7 +312,7 @@ export async function getPosCatalog(limit: number = 50) {
       genericName: String(row.generic_name || ''),
       manufacturer: String(row.manufacturer_name || ''),
       hsnCode: String(row.hsn_code),
-      gstRateBp: Number(row.gst_rate_bp || 1200),
+      gstRateBp: Number(row.gst_rate_bp ?? 1200),
       schedule: String(row.schedule || 'none'),
       baseUnit: String(row.base_unit || 'TAB'),
       rackLocation: String(row.rack_location || ''),
@@ -274,7 +328,7 @@ export async function getPosCatalog(limit: number = 50) {
     catalog,
     customers: customersRes.rows,
     doctors: doctorsRes.rows,
-    shop: shopData.profile || {},
+    shop: { ...shopData.profile, upiVpa: process.env.ERP_UPI_VPA || "" },
   };
 }
 
@@ -283,14 +337,22 @@ export async function getPosCatalog(limit: number = 50) {
  * Searches item name, generic/salt formulation, barcode, or prefix in <5ms.
  * Returns items joined with active batches.
  */
-export async function searchPosItemsFTS(query: string, limit: number = 25) {
+export async function searchPosItemsFTS(query: string, limit: number = 25, composition?: string) {
   const db = await ensureDbReady();
-  const rawQ = (query || '').trim();
+  const rawQ = (query || '').trim().slice(0, 100);
   const cleanQ = rawQ.replace(/^\d+\s*\*\s*/, '').trim();
 
   let matchedItemIds: string[] = [];
 
-  if (!cleanQ) {
+  if (composition !== undefined) {
+    const normalized = composition.trim().slice(0, 1000);
+    if (!normalized) return [];
+    const matching = await db.execute({
+      sql: 'SELECT id FROM items WHERE is_active = 1 AND generic_name = ? COLLATE NOCASE ORDER BY name LIMIT ?',
+      args: [normalized, limit],
+    });
+    matchedItemIds = matching.rows.map((row) => String(row.id));
+  } else if (!cleanQ) {
     const topRes = await db.execute({
       sql: `SELECT id FROM items WHERE is_active = 1 ORDER BY name ASC LIMIT ?`,
       args: [limit],
@@ -307,7 +369,7 @@ export async function searchPosItemsFTS(query: string, limit: number = 25) {
       const ftsPattern = tokens.map((t) => `${t}*`).join(' AND ');
       try {
         const ftsRes = await db.execute({
-          sql: `SELECT item_id FROM items_fts WHERE items_fts MATCH ? LIMIT ?`,
+          sql: `SELECT item_id FROM items_fts JOIN items i ON i.id = items_fts.item_id WHERE items_fts MATCH ? AND i.is_active = 1 LIMIT ?`,
           args: [ftsPattern, limit],
         });
         for (const row of ftsRes.rows) {
@@ -407,7 +469,7 @@ export async function searchPosItemsFTS(query: string, limit: number = 25) {
       genericName: String(row.generic_name || ''),
       manufacturer: String(row.manufacturer_name || ''),
       hsnCode: String(row.hsn_code),
-      gstRateBp: Number(row.gst_rate_bp || 1200),
+      gstRateBp: Number(row.gst_rate_bp ?? 1200),
       schedule: String(row.schedule || 'none'),
       baseUnit: String(row.base_unit || 'TAB'),
       rackLocation: String(row.rack_location || ''),
@@ -426,6 +488,7 @@ export async function searchPosItemsFTS(query: string, limit: number = 25) {
 }
 
 export interface CommitSalePayload {
+  requestId?: string;
   customerId?: string;
   doctorId?: string;
   patientName?: string;
@@ -444,243 +507,275 @@ export interface CommitSalePayload {
 }
 
 export async function commitSaleInvoice(payload: CommitSalePayload) {
-  const db = await ensureDbReady();
-  const todayIso = new Date().toISOString().slice(0, 10);
-  const nowIso = new Date().toISOString();
-
-  if (!payload.lines || payload.lines.length === 0) {
-    throw new Error('Add at least one medicine line to the bill.');
-  }
-
-  // 1. Fetch Items, Batches, Units, and Shop Profile
-  const shopRes = await db.execute(`SELECT * FROM shop_profile WHERE id = 1`);
-  const shop = shopRes.rows[0] || { state_code: '29', gstin: '', name: 'PharmaPilot' };
-  const shopState = String(shop.state_code || '29');
-
-  let custState = shopState;
-  if (payload.customerId) {
-    const custRes = await db.execute({ sql: `SELECT state_code FROM parties WHERE id = ?`, args: [payload.customerId] });
-    if (custRes.rows[0]?.state_code) custState = String(custRes.rows[0].state_code);
-  }
-
-  // 2. Validate Schedule Compliance & Batch Expiries
-  const lineDetails: any[] = [];
-  const complianceLines: any[] = [];
-
-  for (const line of payload.lines) {
-    const itemRes = await db.execute({ sql: `SELECT * FROM items WHERE id = ?`, args: [line.itemId] });
-    const item = itemRes.rows[0];
-    if (!item) throw new Error(`Medicine not found: ${line.itemId}`);
-
-    const batchRes = await db.execute({
-      sql: `SELECT b.*, v.current_qty_base
-            FROM batches b
-            JOIN v_batch_stock v ON v.batch_id = b.id
-            WHERE b.id = ?`,
-      args: [line.batchId],
-    });
-    const batch = batchRes.rows[0];
-    if (!batch) throw new Error(`Batch not found: ${line.batchId}`);
-
-    if (isBatchExpired(String(batch.expiry_date), todayIso)) {
-      throw new Error(`Batch ${batch.batch_no} of ${item.name} is EXPIRED (${batch.expiry_date}). Hard blocked.`);
+  return writeTransaction(async (db) => {
+    const todayIso = indiaDate();
+    const nowIso = new Date().toISOString();
+    const { requestId, ...sale } = payload;
+    if (requestId && !/^[a-f0-9-]{36}$/i.test(requestId)) throw new Error('Invalid checkout request.');
+    const saleId = `sal_${requestId || randomUUID()}`;
+    const requestHash = requestId ? createHash('sha256').update(JSON.stringify(sale)).digest('hex') : '';
+    if (requestId) {
+      const existing = (await db.execute({
+        sql: `SELECT invoice_no, subtotal_paise, total_paise, round_off_paise, cgst_paise,
+                     sgst_paise, igst_paise, notes FROM sales_invoices WHERE id = ?`,
+        args: [saleId],
+      })).rows[0];
+      if (existing) {
+        if (existing.notes !== requestHash) throw new Error('This checkout request was already used.');
+        return {
+          saleId, invoiceNo: String(existing.invoice_no), totalPaise: Number(existing.total_paise),
+          roundOffPaise: Number(existing.round_off_paise), cgstPaise: Number(existing.cgst_paise),
+          sgstPaise: Number(existing.sgst_paise), igstPaise: Number(existing.igst_paise),
+          subtotalPaise: Number(existing.subtotal_paise),
+        };
+      }
     }
 
-    const unitsRes = await db.execute({ sql: `SELECT * FROM item_units WHERE item_id = ? AND is_default_sale = 1`, args: [item.id] });
-    const packSize = Number(unitsRes.rows[0]?.qty_in_base_unit || 1);
-    const saleUnitName = String(unitsRes.rows[0]?.unit_name || item.base_unit);
-
-    const lineQty = Number(line.qty ?? line.qtyBase ?? 1);
-    const qtyBase = line.unitMode === 'pack' ? lineQty * packSize : Number(line.qtyBase ?? lineQty);
-    const availBase = Number(batch.current_qty_base || 0);
-
-    if (qtyBase > availBase) {
-      throw new Error(`Oversell prevented: Batch ${batch.batch_no} has only ${availBase} base units, requested ${qtyBase}.`);
+    if (!payload.lines || payload.lines.length === 0) {
+      throw new Error('Add at least one medicine line to the bill.');
     }
 
-    const unitMrpPaise = line.unitMode === 'pack' ? Number(batch.mrp_paise) : Math.round(Number(batch.mrp_paise) / packSize);
-    const discBp = Math.round((Number(line.discountPct) || 0) * 100);
+    if (payload.paymentMode === 'credit' && !payload.customerId) {
+      throw new Error('Select a customer before posting a credit sale.');
+    }
 
-    const tax = computeLineTax({
-      qty: lineQty,
-      ratePaise: unitMrpPaise,
-      discountPctBp: discBp,
-      gstRateBp: Number(item.gst_rate_bp || 1200),
-      taxInclusive: true,
-      shopStateCode: shopState,
-      partyStateCode: custState,
+    // 1. Fetch Items, Batches, Units, and Shop Profile
+    const shopRes = await db.execute(`SELECT * FROM shop_profile WHERE id = 1`);
+    const shop = shopRes.rows[0] || { state_code: '29', gstin: '', name: 'PharmaPilot' };
+    const shopState = String(shop.state_code || '29');
+
+    let custState = shopState;
+    if (payload.customerId) {
+      const custRes = await db.execute({ sql: `SELECT state_code FROM parties WHERE id = ?`, args: [payload.customerId] });
+      if (custRes.rows[0]?.state_code) custState = String(custRes.rows[0].state_code);
+    }
+
+    // 2. Validate Schedule Compliance & Batch Expiries
+    const lineDetails: any[] = [];
+    const batchTotals = new Map<string, number>();
+    const complianceLines: any[] = [];
+
+    for (const line of payload.lines) {
+      const itemRes = await db.execute({ sql: `SELECT * FROM items WHERE id = ? AND is_active = 1`, args: [line.itemId] });
+      const item = itemRes.rows[0];
+      if (!item) throw new Error(`Medicine not found: ${line.itemId}`);
+
+      const batchRes = await db.execute({
+        sql: `SELECT b.*, v.current_qty_base
+              FROM batches b
+              JOIN v_batch_stock v ON v.batch_id = b.id
+              WHERE b.id = ?`,
+        args: [line.batchId],
+      });
+      const batch = batchRes.rows[0];
+      if (!batch || batch.item_id !== item.id) throw new Error(`Batch does not belong to ${item.name}.`);
+
+      if (isBatchExpired(String(batch.expiry_date), todayIso)) {
+        throw new Error(`Batch ${batch.batch_no} of ${item.name} is EXPIRED (${batch.expiry_date}). Hard blocked.`);
+      }
+
+      const unitsRes = await db.execute({ sql: `SELECT * FROM item_units WHERE item_id = ? AND is_default_sale = 1`, args: [item.id] });
+      const packSize = Number(unitsRes.rows[0]?.qty_in_base_unit || 1);
+      const saleUnitName = String(unitsRes.rows[0]?.unit_name || item.base_unit);
+
+      const lineQty = Number(line.qty ?? line.qtyBase ?? 1);
+      const qtyBase = line.unitMode === 'pack' ? lineQty * packSize : Number(line.qtyBase ?? lineQty);
+      const availBase = Number(batch.current_qty_base || 0);
+
+      if (!Number.isSafeInteger(lineQty) || lineQty < 1 || !Number.isSafeInteger(qtyBase) || qtyBase < 1) {
+        throw new Error('Sale quantity must be a positive whole number.');
+      }
+      const requestedBase = (batchTotals.get(line.batchId) || 0) + qtyBase;
+      batchTotals.set(line.batchId, requestedBase);
+      if (requestedBase > availBase) {
+        throw new Error(`Oversell prevented: Batch ${batch.batch_no} has only ${availBase} base units, requested ${requestedBase}.`);
+      }
+
+      const unitMrpPaise = line.unitMode === 'pack' ? Number(batch.mrp_paise) : Math.round(Number(batch.mrp_paise) / packSize);
+      const discBp = Math.round((Number(line.discountPct) || 0) * 100);
+
+      const tax = computeLineTax({
+        qty: lineQty,
+        ratePaise: unitMrpPaise,
+        discountPctBp: discBp,
+        gstRateBp: Number(item.gst_rate_bp ?? 1200),
+        taxInclusive: true,
+        shopStateCode: shopState,
+        partyStateCode: custState,
+      });
+
+      lineDetails.push({
+        item,
+        batch,
+        packSize,
+        saleUnitName,
+        unitMode: line.unitMode,
+        qty: line.qty,
+        qtyBase,
+        unitMrpPaise,
+        discountPctBp: discBp,
+        tax,
+      });
+
+      complianceLines.push({
+        itemId: String(item.id),
+        itemName: String(item.name),
+        schedule: String(item.schedule),
+        batchNo: String(batch.batch_no),
+        qty: qtyBase,
+      });
+    }
+
+    // Validate CDSCO Compliance if restricted items are present
+    let doctorInfo: any = null;
+    if (payload.doctorId) {
+      const docRes = await db.execute({ sql: `SELECT * FROM doctors WHERE id = ?`, args: [payload.doctorId] });
+      doctorInfo = docRes.rows[0];
+    }
+
+    const complianceRes = validatePrescriptionCompliance({
+      lines: complianceLines,
+      patientName: payload.patientName,
+      patientAddress: payload.patientAddress,
+      doctorName: doctorInfo?.name,
+      doctorRegNo: doctorInfo?.reg_no,
     });
 
-    lineDetails.push({
-      item,
-      batch,
-      packSize,
-      saleUnitName,
-      unitMode: line.unitMode,
-      qty: line.qty,
-      qtyBase,
-      unitMrpPaise,
-      discountPctBp: discBp,
-      tax,
-    });
+    if (!complianceRes.valid) {
+      throw new Error(`Schedule Compliance: ${complianceRes.errors.join('; ')}`);
+    }
 
-    complianceLines.push({
-      itemId: String(item.id),
-      itemName: String(item.name),
-      schedule: String(item.schedule),
-      batchNo: String(batch.batch_no),
-      qty: qtyBase,
-    });
-  }
+    // 3. Summarize Invoice Tax & Round Off
+    const summary = summarizeInvoiceTax(
+      lineDetails.map((l) => l.tax),
+      payload.billDiscountPaise || 0
+    );
 
-  // Validate CDSCO Compliance if restricted items are present
-  let doctorInfo: any = null;
-  if (payload.doctorId) {
-    const docRes = await db.execute({ sql: `SELECT * FROM doctors WHERE id = ?`, args: [payload.doctorId] });
-    doctorInfo = docRes.rows[0];
-  }
+    // 4. Generate Next Invoice Number
+    const prefix = 'INV';
+    const fyYear = todayIso.slice(2, 4);
+    const countRes = await db.execute(`SELECT COUNT(*) as cnt FROM sales_invoices`);
+    const seq = Number(countRes.rows[0]?.cnt || 0) + 1;
+    const invoiceNo = `${prefix}-${fyYear}${String(seq).padStart(4, '0')}`;
 
-  const complianceRes = validatePrescriptionCompliance({
-    lines: complianceLines,
-    patientName: payload.patientName,
-    patientAddress: payload.patientAddress,
-    doctorName: doctorInfo?.name,
-    doctorRegNo: doctorInfo?.reg_no,
-  });
+    const paidPaise = payload.paymentMode === 'credit' ? 0 : payload.paidPaise ?? summary.totalPaise;
 
-  if (!complianceRes.valid) {
-    throw new Error(`Schedule Compliance: ${complianceRes.errors.join('; ')}`);
-  }
-
-  // 3. Summarize Invoice Tax & Round Off
-  const summary = summarizeInvoiceTax(
-    lineDetails.map((l) => l.tax),
-    payload.billDiscountPaise || 0
-  );
-
-  // 4. Generate Next Invoice Number
-  const prefix = 'INV';
-  const fyYear = todayIso.slice(2, 4);
-  const countRes = await db.execute(`SELECT COUNT(*) as cnt FROM sales_invoices`);
-  const seq = Number(countRes.rows[0]?.cnt || 0) + 1;
-  const invoiceNo = `${prefix}-${fyYear}${String(seq).padStart(4, '0')}`;
-  const saleId = `sal_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-
-  const paidPaise = payload.paymentMode === 'credit' ? 0 : payload.paidPaise ?? summary.totalPaise;
-
-  // 5. Execute DB Inserts
-  await db.execute({
-    sql: `INSERT INTO sales_invoices (
-      id, invoice_no, invoice_date, customer_id, doctor_id, patient_name, patient_address,
-      subtotal_paise, discount_paise, cgst_paise, sgst_paise, igst_paise, round_off_paise,
-      total_paise, payment_mode, paid_paise, status, notes, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'posted', '', ?)`,
-    args: [
-      saleId,
-      invoiceNo,
-      todayIso,
-      payload.customerId || null,
-      payload.doctorId || null,
-      payload.patientName || '',
-      payload.patientAddress || '',
-      summary.subtotalPaise,
-      summary.discountPaise,
-      summary.cgstPaise,
-      summary.sgstPaise,
-      summary.igstPaise,
-      summary.roundOffPaise,
-      summary.totalPaise,
-      payload.paymentMode,
-      paidPaise,
-      nowIso,
-    ],
-  });
-
-  for (let idx = 0; idx < lineDetails.length; idx++) {
-    const l = lineDetails[idx];
-    const saleItemId = `si_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`;
-
+    // 5. Execute DB Inserts
     await db.execute({
-      sql: `INSERT INTO sales_items (
-        id, sale_id, item_id, batch_id, qty_base, rate_paise, mrp_paise,
-        discount_pct_bp, gst_rate_bp, taxable_paise, tax_paise, line_total_paise
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      sql: `INSERT INTO sales_invoices (
+        id, invoice_no, invoice_date, customer_id, doctor_id, patient_name, patient_address,
+        subtotal_paise, discount_paise, cgst_paise, sgst_paise, igst_paise, round_off_paise,
+        total_paise, payment_mode, paid_paise, status, notes, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'posted', ?, ?)`,
       args: [
-        saleItemId,
         saleId,
-        l.item.id,
-        l.batch.id,
-        l.qtyBase,
-        l.unitMrpPaise,
-        l.batch.mrp_paise,
-        l.discountPctBp,
-        l.item.gst_rate_bp,
-        l.tax.taxablePaise,
-        l.tax.taxPaise,
-        l.tax.lineTotalPaise,
+        invoiceNo,
+        todayIso,
+        payload.customerId || null,
+        payload.doctorId || null,
+        payload.patientName || '',
+        payload.patientAddress || '',
+        summary.subtotalPaise,
+        summary.discountPaise,
+        summary.cgstPaise,
+        summary.sgstPaise,
+        summary.igstPaise,
+        summary.roundOffPaise,
+        summary.totalPaise,
+        payload.paymentMode,
+        paidPaise,
+        requestHash,
+        nowIso,
       ],
     });
 
-    // Stock Movement (Outward Sale)
-    await db.execute({
-      sql: `INSERT INTO stock_movements (
-        id, item_id, batch_id, qty_base_signed, movement_type, ref_doc_type, ref_doc_id, created_at
-      ) VALUES (?, ?, ?, ?, 'sale', 'SALE', ?, ?)`,
-      args: [`sm_${Date.now()}_${idx}`, l.item.id, l.batch.id, -l.qtyBase, saleId, nowIso],
-    });
+    for (let idx = 0; idx < lineDetails.length; idx++) {
+      const l = lineDetails[idx];
+      const saleItemId = `si_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`;
 
-    // Schedule Register Record
-    if (isRestrictedSchedule(l.item.schedule)) {
       await db.execute({
-        sql: `INSERT INTO schedule_register (
-          id, sale_id, sale_item_id, date, patient_name, patient_address,
-          doctor_name, doctor_reg_no, item_name, batch_no, qty, schedule
+        sql: `INSERT INTO sales_items (
+          id, sale_id, item_id, batch_id, qty_base, rate_paise, mrp_paise,
+          discount_pct_bp, gst_rate_bp, taxable_paise, tax_paise, line_total_paise
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         args: [
-          `sr_${Date.now()}_${idx}`,
-          saleId,
           saleItemId,
-          todayIso,
-          payload.patientName || '',
-          payload.patientAddress || '',
-          doctorInfo?.name || '',
-          doctorInfo?.reg_no || '',
-          l.item.name,
-          l.batch.batch_no,
+          saleId,
+          l.item.id,
+          l.batch.id,
           l.qtyBase,
-          l.item.schedule,
+          l.unitMrpPaise,
+          l.batch.mrp_paise,
+          l.discountPctBp,
+          l.item.gst_rate_bp,
+          l.tax.taxablePaise,
+          l.tax.taxPaise,
+          l.tax.lineTotalPaise,
         ],
       });
+
+      // Stock Movement (Outward Sale)
+      await db.execute({
+        sql: `INSERT INTO stock_movements (
+          id, item_id, batch_id, qty_base_signed, movement_type, ref_doc_type, ref_doc_id, created_at
+        ) VALUES (?, ?, ?, ?, 'sale', 'SALE', ?, ?)`,
+        args: [`sm_${Date.now()}_${idx}`, l.item.id, l.batch.id, -l.qtyBase, saleId, nowIso],
+      });
+
+      // Schedule Register Record
+      if (isRestrictedSchedule(l.item.schedule)) {
+        await db.execute({
+          sql: `INSERT INTO schedule_register (
+            id, sale_id, sale_item_id, date, patient_name, patient_address,
+            doctor_name, doctor_reg_no, item_name, batch_no, qty, schedule
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          args: [
+            `sr_${Date.now()}_${idx}`,
+            saleId,
+            saleItemId,
+            todayIso,
+            payload.patientName || '',
+            payload.patientAddress || '',
+            doctorInfo?.name || '',
+            doctorInfo?.reg_no || '',
+            l.item.name,
+            l.batch.batch_no,
+            l.qtyBase,
+            l.item.schedule,
+          ],
+        });
+      }
     }
-  }
 
-  // Payment record
-  if (paidPaise > 0) {
-    await db.execute({
-      sql: `INSERT INTO sales_payments (id, sale_id, mode, amount_paise, reference) VALUES (?, ?, ?, ?, ?)`,
-      args: [`sp_${Date.now()}`, saleId, payload.paymentMode, paidPaise, invoiceNo],
-    });
-  }
+    // Payment record
+    if (paidPaise > 0) {
+      await db.execute({
+        sql: `INSERT INTO sales_payments (id, sale_id, mode, amount_paise, reference) VALUES (?, ?, ?, ?, ?)`,
+        args: [`sp_${saleId}`, saleId, payload.paymentMode, paidPaise, invoiceNo],
+      });
+    }
 
-  // Ledger entry for credit bill
-  if (payload.paymentMode === 'credit' && payload.customerId) {
-    await db.execute({
-      sql: `INSERT INTO ledger_entries (
-        id, party_id, date, doc_type, doc_id, debit_paise, credit_paise, narration
-      ) VALUES (?, ?, ?, 'SALE_INVOICE', ?, ?, 0, ?)`,
-      args: [`le_${Date.now()}`, payload.customerId, todayIso, invoiceNo, summary.totalPaise, `Credit Bill #${invoiceNo}`],
-    });
-  }
+    // Ledger entry for credit bill
+    if (payload.paymentMode === 'credit' && payload.customerId) {
+      await db.execute({
+        sql: `INSERT INTO ledger_entries (
+          id, party_id, date, doc_type, doc_id, debit_paise, credit_paise, narration
+        ) VALUES (?, ?, ?, 'SALE_INVOICE', ?, ?, 0, ?)`,
+        args: [`le_${saleId}`, payload.customerId, todayIso, invoiceNo, summary.totalPaise, `Credit Bill #${invoiceNo}`],
+      });
+    }
 
-  return {
-    saleId,
-    invoiceNo,
-    totalPaise: summary.totalPaise,
-    roundOffPaise: summary.roundOffPaise,
-    cgstPaise: summary.cgstPaise,
-    sgstPaise: summary.sgstPaise,
-    subtotalPaise: summary.subtotalPaise,
-  };
+    return {
+      saleId,
+      invoiceNo,
+      totalPaise: summary.totalPaise,
+      roundOffPaise: summary.roundOffPaise,
+      cgstPaise: summary.cgstPaise,
+      sgstPaise: summary.sgstPaise,
+      igstPaise: summary.igstPaise,
+      subtotalPaise: summary.subtotalPaise,
+    };
+  });
 }
 
 export interface ProcessSalesReturnPayload {
@@ -704,214 +799,215 @@ export interface ProcessSalesReturnPayload {
  * - Generates sequence return number (SRN-YYYY-XXXX).
  */
 export async function processSalesReturn(payload: ProcessSalesReturnPayload) {
-  const db = await ensureDbReady();
-  const todayIso = new Date().toISOString().slice(0, 10);
-  const nowIso = new Date().toISOString();
+  return writeTransaction(async (db) => {
+    const todayIso = indiaDate();
+    const nowIso = new Date().toISOString();
 
-  if (!payload.items || payload.items.length === 0) {
-    throw new Error('At least one item is required for a sales return.');
-  }
-
-  for (const item of payload.items) {
-    if (!item.qtyBase || item.qtyBase <= 0) {
-      throw new Error(`Invalid return quantity (${item.qtyBase}) for item ${item.itemId}`);
+    if (!payload.items || payload.items.length === 0) {
+      throw new Error('At least one item is required for a sales return.');
     }
-    if (item.ratePaise < 0) {
-      throw new Error(`Invalid return rate (${item.ratePaise}) for item ${item.itemId}`);
-    }
-  }
 
-  // 1. Resolve Shop Profile
-  const shopRes = await db.execute(`SELECT * FROM shop_profile WHERE id = 1`);
-  const shop = shopRes.rows[0] || { state_code: '29', gstin: '', name: 'PharmaPilot' };
-  const shopState = String(shop.state_code || '29');
-
-  // 2. Resolve Original Invoice & Customer ID
-  let originalSaleId: string | null = null;
-  let customerId = payload.customerId || null;
-
-  if (payload.originalInvoiceNo) {
-    const saleRes = await db.execute({
-      sql: `SELECT id, customer_id FROM sales_invoices WHERE UPPER(invoice_no) = ?`,
-      args: [payload.originalInvoiceNo.trim().toUpperCase()],
-    });
-    if (saleRes.rows.length > 0) {
-      originalSaleId = String(saleRes.rows[0].id);
-      if (!customerId && saleRes.rows[0].customer_id) {
-        customerId = String(saleRes.rows[0].customer_id);
+    for (const item of payload.items) {
+      if (!item.qtyBase || item.qtyBase <= 0) {
+        throw new Error(`Invalid return quantity (${item.qtyBase}) for item ${item.itemId}`);
+      }
+      if (item.ratePaise < 0) {
+        throw new Error(`Invalid return rate (${item.ratePaise}) for item ${item.itemId}`);
       }
     }
-  }
 
-  if (payload.refundMode === 'credit' && !customerId) {
-    throw new Error('Customer credit refund requires a registered customer account.');
-  }
+    // 1. Resolve Shop Profile
+    const shopRes = await db.execute(`SELECT * FROM shop_profile WHERE id = 1`);
+    const shop = shopRes.rows[0] || { state_code: '29', gstin: '', name: 'PharmaPilot' };
+    const shopState = String(shop.state_code || '29');
 
-  let custState = shopState;
-  if (customerId) {
-    const custRes = await db.execute({
-      sql: `SELECT state_code FROM parties WHERE id = ?`,
-      args: [customerId],
-    });
-    if (custRes.rows[0]?.state_code) {
-      custState = String(custRes.rows[0].state_code);
+    // 2. Resolve Original Invoice & Customer ID
+    let originalSaleId: string | null = null;
+    let customerId = payload.customerId || null;
+
+    if (payload.originalInvoiceNo) {
+      const saleRes = await db.execute({
+        sql: `SELECT id, customer_id FROM sales_invoices WHERE UPPER(invoice_no) = ?`,
+        args: [payload.originalInvoiceNo.trim().toUpperCase()],
+      });
+      if (saleRes.rows.length > 0) {
+        originalSaleId = String(saleRes.rows[0].id);
+        if (!customerId && saleRes.rows[0].customer_id) {
+          customerId = String(saleRes.rows[0].customer_id);
+        }
+      }
     }
-  }
 
-  // 3. Compute Line Taxes and Totals
-  let subtotalPaise = 0;
-  let taxPaise = 0;
-  let totalPaise = 0;
-  const processedLines: any[] = [];
+    if (payload.refundMode === 'credit' && !customerId) {
+      throw new Error('Customer credit refund requires a registered customer account.');
+    }
 
-  for (const line of payload.items) {
-    const itemRes = await db.execute({
-      sql: `SELECT id, name, gst_rate_bp, base_unit FROM items WHERE id = ?`,
-      args: [line.itemId],
-    });
-    const itemRow = itemRes.rows[0];
-    if (!itemRow) throw new Error(`Medicine not found: ${line.itemId}`);
+    let custState = shopState;
+    if (customerId) {
+      const custRes = await db.execute({
+        sql: `SELECT state_code FROM parties WHERE id = ?`,
+        args: [customerId],
+      });
+      if (custRes.rows[0]?.state_code) {
+        custState = String(custRes.rows[0].state_code);
+      }
+    }
 
-    const batchRes = await db.execute({
-      sql: `SELECT id, batch_no, expiry_date FROM batches WHERE id = ?`,
-      args: [line.batchId],
-    });
-    const batchRow = batchRes.rows[0];
-    if (!batchRow) throw new Error(`Batch not found: ${line.batchId}`);
+    // 3. Compute Line Taxes and Totals
+    let subtotalPaise = 0;
+    let taxPaise = 0;
+    let totalPaise = 0;
+    const processedLines: any[] = [];
 
-    const gstRateBp = Number(itemRow.gst_rate_bp || 1200);
-    const tax = computeLineTax({
-      qty: line.qtyBase,
-      ratePaise: line.ratePaise,
-      discountPctBp: 0,
-      gstRateBp,
-      taxInclusive: true,
-      shopStateCode: shopState,
-      partyStateCode: custState,
-    });
+    for (const line of payload.items) {
+      const itemRes = await db.execute({
+        sql: `SELECT id, name, gst_rate_bp, base_unit FROM items WHERE id = ?`,
+        args: [line.itemId],
+      });
+      const itemRow = itemRes.rows[0];
+      if (!itemRow) throw new Error(`Medicine not found: ${line.itemId}`);
 
-    subtotalPaise += tax.taxablePaise;
-    taxPaise += tax.taxPaise;
-    totalPaise += tax.lineTotalPaise;
+      const batchRes = await db.execute({
+        sql: `SELECT id, batch_no, expiry_date FROM batches WHERE id = ?`,
+        args: [line.batchId],
+      });
+      const batchRow = batchRes.rows[0];
+      if (!batchRow) throw new Error(`Batch not found: ${line.batchId}`);
 
-    processedLines.push({
-      itemId: line.itemId,
-      batchId: line.batchId,
-      qtyBase: line.qtyBase,
-      ratePaise: line.ratePaise,
-      taxablePaise: tax.taxablePaise,
-      taxPaise: tax.taxPaise,
-      lineTotalPaise: tax.lineTotalPaise,
-      disposition: line.disposition || 'restock',
-      itemName: String(itemRow.name),
-      batchNo: String(batchRow.batch_no),
-      expiryDate: String(batchRow.expiry_date),
-      baseUnit: String(itemRow.base_unit || 'TAB'),
-    });
-  }
+      const gstRateBp = Number(itemRow.gst_rate_bp ?? 1200);
+      const tax = computeLineTax({
+        qty: line.qtyBase,
+        ratePaise: line.ratePaise,
+        discountPctBp: 0,
+        gstRateBp,
+        taxInclusive: true,
+        shopStateCode: shopState,
+        partyStateCode: custState,
+      });
 
-  // 4. Generate Sequence Return Number (e.g. SRN-2026-0001)
-  const year = new Date().getFullYear();
-  const countRes = await db.execute(`SELECT COUNT(*) as cnt FROM sales_returns`);
-  const seq = Number(countRes.rows[0]?.cnt || 0) + 1;
-  const returnNo = `SRN-${year}-${String(seq).padStart(4, '0')}`;
-  const returnId = `sr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      subtotalPaise += tax.taxablePaise;
+      taxPaise += tax.taxPaise;
+      totalPaise += tax.lineTotalPaise;
 
-  // 5. Insert into sales_returns
-  await db.execute({
-    sql: `INSERT INTO sales_returns (
-      id, return_no, return_date, original_sale_id, customer_id, reason,
-      refund_mode, subtotal_paise, tax_paise, total_paise, created_by, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
-    args: [
-      returnId,
-      returnNo,
-      todayIso,
-      originalSaleId,
-      customerId,
-      payload.reason || 'Customer Return',
-      payload.refundMode,
-      subtotalPaise,
-      taxPaise,
-      totalPaise,
-      nowIso,
-    ],
-  });
+      processedLines.push({
+        itemId: line.itemId,
+        batchId: line.batchId,
+        qtyBase: line.qtyBase,
+        ratePaise: line.ratePaise,
+        taxablePaise: tax.taxablePaise,
+        taxPaise: tax.taxPaise,
+        lineTotalPaise: tax.lineTotalPaise,
+        disposition: line.disposition || 'restock',
+        itemName: String(itemRow.name),
+        batchNo: String(batchRow.batch_no),
+        expiryDate: String(batchRow.expiry_date),
+        baseUnit: String(itemRow.base_unit || 'TAB'),
+      });
+    }
 
-  // 6. Insert return items and handle stock movement if disposition == 'restock'
-  for (let idx = 0; idx < processedLines.length; idx++) {
-    const l = processedLines[idx];
-    const returnItemId = `sri_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`;
+    // 4. Generate Sequence Return Number (e.g. SRN-2026-0001)
+    const year = new Date().getFullYear();
+    const countRes = await db.execute(`SELECT COUNT(*) as cnt FROM sales_returns`);
+    const seq = Number(countRes.rows[0]?.cnt || 0) + 1;
+    const returnNo = `SRN-${year}-${String(seq).padStart(4, '0')}`;
+    const returnId = `sr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 
+    // 5. Insert into sales_returns
     await db.execute({
-      sql: `INSERT INTO sales_return_items (
-        id, return_id, item_id, batch_id, qty_base, rate_paise,
-        tax_paise, line_total_paise, disposition
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      sql: `INSERT INTO sales_returns (
+        id, return_no, return_date, original_sale_id, customer_id, reason,
+        refund_mode, subtotal_paise, tax_paise, total_paise, created_by, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
       args: [
-        returnItemId,
         returnId,
-        l.itemId,
-        l.batchId,
-        l.qtyBase,
-        l.ratePaise,
-        l.taxPaise,
-        l.lineTotalPaise,
-        l.disposition,
+        returnNo,
+        todayIso,
+        originalSaleId,
+        customerId,
+        payload.reason || 'Customer Return',
+        payload.refundMode,
+        subtotalPaise,
+        taxPaise,
+        totalPaise,
+        nowIso,
       ],
     });
 
-    // If disposition == 'restock', insert into stock_movements with positive qty (+qtyBase)
-    if (l.disposition === 'restock') {
-      const smId = `sm_srn_${Date.now()}_${idx}`;
+    // 6. Insert return items and handle stock movement if disposition == 'restock'
+    for (let idx = 0; idx < processedLines.length; idx++) {
+      const l = processedLines[idx];
+      const returnItemId = `sri_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`;
+
       await db.execute({
-        sql: `INSERT INTO stock_movements (
-          id, item_id, batch_id, qty_base_signed, movement_type, ref_doc_type, ref_doc_id, created_at
-        ) VALUES (?, ?, ?, ?, 'sale_return', 'sale_return', ?, ?)`,
+        sql: `INSERT INTO sales_return_items (
+          id, return_id, item_id, batch_id, qty_base, rate_paise,
+          tax_paise, line_total_paise, disposition
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         args: [
-          smId,
+          returnItemId,
+          returnId,
           l.itemId,
           l.batchId,
           l.qtyBase,
+          l.ratePaise,
+          l.taxPaise,
+          l.lineTotalPaise,
+          l.disposition,
+        ],
+      });
+
+      // If disposition == 'restock', insert into stock_movements with positive qty (+qtyBase)
+      if (l.disposition === 'restock') {
+        const smId = `sm_srn_${Date.now()}_${idx}`;
+        await db.execute({
+          sql: `INSERT INTO stock_movements (
+            id, item_id, batch_id, qty_base_signed, movement_type, ref_doc_type, ref_doc_id, created_at
+          ) VALUES (?, ?, ?, ?, 'sale_return', 'sale_return', ?, ?)`,
+          args: [
+            smId,
+            l.itemId,
+            l.batchId,
+            l.qtyBase,
+            returnNo,
+            nowIso,
+          ],
+        });
+      }
+    }
+
+    // 7. If refundMode == 'credit' and customerId exists, credit customer ledger to reduce customer balance
+    if (payload.refundMode === 'credit' && customerId) {
+      const leId = `le_srn_${Date.now()}`;
+      await db.execute({
+        sql: `INSERT INTO ledger_entries (
+          id, party_id, date, doc_type, doc_id, debit_paise, credit_paise, narration
+        ) VALUES (?, ?, ?, 'SALE_RETURN', ?, 0, ?, ?)`,
+        args: [
+          leId,
+          customerId,
+          todayIso,
           returnNo,
-          nowIso,
+          totalPaise,
+          `Credit Note #${returnNo} (Sales Return: ${payload.reason || 'Patient Return'})`,
         ],
       });
     }
-  }
 
-  // 7. If refundMode == 'credit' and customerId exists, credit customer ledger to reduce customer balance
-  if (payload.refundMode === 'credit' && customerId) {
-    const leId = `le_srn_${Date.now()}`;
-    await db.execute({
-      sql: `INSERT INTO ledger_entries (
-        id, party_id, date, doc_type, doc_id, debit_paise, credit_paise, narration
-      ) VALUES (?, ?, ?, 'SALE_RETURN', ?, 0, ?, ?)`,
-      args: [
-        leId,
-        customerId,
-        todayIso,
-        returnNo,
-        totalPaise,
-        `Credit Note #${returnNo} (Sales Return: ${payload.reason || 'Patient Return'})`,
-      ],
-    });
-  }
-
-  return {
-    success: true,
-    returnId,
-    returnNo,
-    returnDate: todayIso,
-    originalInvoiceNo: payload.originalInvoiceNo || null,
-    customerId,
-    refundMode: payload.refundMode,
-    reason: payload.reason,
-    subtotalPaise,
-    taxPaise,
-    totalPaise,
-    items: processedLines,
-  };
+    return {
+      success: true,
+      returnId,
+      returnNo,
+      returnDate: todayIso,
+      originalInvoiceNo: payload.originalInvoiceNo || null,
+      customerId,
+      refundMode: payload.refundMode,
+      reason: payload.reason,
+      subtotalPaise,
+      taxPaise,
+      totalPaise,
+      items: processedLines,
+    };
+  });
 }
 
 /**
@@ -1012,7 +1108,7 @@ export async function getInventoryStock(options?: {
   offset?: number;
 }) {
   const db = await ensureDbReady();
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = indiaDate();
   const q = (options?.query || '').trim();
   const limit = Math.min(250, Math.max(1, options?.limit || 100));
   const offset = Math.max(0, options?.offset || 0);
@@ -1130,7 +1226,7 @@ export async function getInventoryStock(options?: {
       category: String(row.category || 'Medicine'),
       drugForm: String(row.drug_form || 'Tablet'),
       hsnCode: String(row.hsn_code || '3004'),
-      gstRateBp: Number(row.gst_rate_bp || 1200),
+      gstRateBp: Number(row.gst_rate_bp ?? 1200),
       rackLocation: String(row.rack_location || '—'),
       schedule: String(row.schedule || 'none'),
       baseUnit: String(row.base_unit || 'TAB'),
@@ -1173,22 +1269,23 @@ export async function createStockAdjustment(params: {
   movementType: 'adjustment' | 'damage' | 'expiry_writeoff' | 'opening';
   reason: string;
 }) {
-  const db = await ensureDbReady();
-  const batchRes = await db.execute({ sql: `SELECT item_id, batch_no FROM batches WHERE id = ?`, args: [params.batchId] });
-  const batch = batchRes.rows[0];
-  if (!batch) throw new Error('Selected batch not found.');
+  return writeTransaction(async (db) => {
+    const batchRes = await db.execute({ sql: `SELECT item_id, batch_no FROM batches WHERE id = ?`, args: [params.batchId] });
+    const batch = batchRes.rows[0];
+    if (!batch) throw new Error('Selected batch not found.');
 
-  const nowIso = new Date().toISOString();
-  const smId = `sm_adj_${Date.now()}`;
+    const nowIso = new Date().toISOString();
+    const smId = `sm_adj_${Date.now()}`;
 
-  await db.execute({
-    sql: `INSERT INTO stock_movements (
-      id, item_id, batch_id, qty_base_signed, movement_type, ref_doc_type, ref_doc_id, created_at
-    ) VALUES (?, ?, ?, ?, ?, 'STOCK_ADJUSTMENT', ?, ?)`,
-    args: [smId, batch.item_id, params.batchId, params.qtySigned, params.movementType, params.reason || 'Manual Adjustment', nowIso],
+    await db.execute({
+      sql: `INSERT INTO stock_movements (
+        id, item_id, batch_id, qty_base_signed, movement_type, ref_doc_type, ref_doc_id, created_at
+      ) VALUES (?, ?, ?, ?, ?, 'STOCK_ADJUSTMENT', ?, ?)`,
+      args: [smId, batch.item_id, params.batchId, params.qtySigned, params.movementType, params.reason || 'Manual Adjustment', nowIso],
+    });
+
+    return { success: true, id: smId };
   });
-
-  return { success: true, id: smId };
 }
 
 // ----------------------------------------------------------------------------
@@ -1224,95 +1321,99 @@ export interface CreateMedicineMasterPayload {
 }
 
 export async function createMedicineMaster(payload: CreateMedicineMasterPayload) {
-  const db = await ensureDbReady();
-  const cleanName = (payload.name || '').trim();
-  if (!cleanName) {
-    throw new Error('Medicine name is required.');
-  }
+  return writeTransaction(async (db) => {
+    const cleanName = (payload.name || '').trim();
+    if (!cleanName) {
+      throw new Error('Medicine name is required.');
+    }
 
-  const nowIso = new Date().toISOString();
+    const nowIso = new Date().toISOString();
 
-  // Handle manufacturer auto-insertion
-  let mfrId = payload.manufacturerId || null;
-  const cleanMfr = (payload.manufacturerName || '').trim();
-  if (!mfrId && cleanMfr) {
-    const existingMfr = await db.execute({
-      sql: 'SELECT id FROM manufacturers WHERE LOWER(name) = LOWER(?)',
-      args: [cleanMfr],
+    // Handle manufacturer auto-insertion
+    let mfrId = payload.manufacturerId || null;
+    const cleanMfr = (payload.manufacturerName || '').trim();
+    if (!mfrId && cleanMfr) {
+      const existingMfr = await db.execute({
+        sql: 'SELECT id FROM manufacturers WHERE LOWER(name) = LOWER(?)',
+        args: [cleanMfr],
+      });
+      if (existingMfr.rows[0]?.id) {
+        mfrId = String(existingMfr.rows[0].id);
+      } else {
+        mfrId = `mfr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        await db.execute({
+          sql: 'INSERT INTO manufacturers (id, name, is_active, created_at) VALUES (?, ?, 1, ?)',
+          args: [mfrId, cleanMfr, nowIso],
+        });
+      }
+    }
+
+    const itemId = `med_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const baseUnit = (payload.baseUnit || 'TAB').trim().toUpperCase();
+    const packSize = payload.packSize ?? 1;
+    const gstRate = payload.gstRateBp ?? 1200;
+    if (!Number.isSafeInteger(packSize) || packSize < 1) throw new Error('Enter a positive, whole pack size.');
+    if (!Number.isSafeInteger(gstRate) || gstRate < 0 || gstRate > 10000) throw new Error('Enter a valid GST percentage.');
+    const packUnit = (payload.packUnit || (packSize > 1 ? 'STRIP' : baseUnit)).trim().toUpperCase();
+
+    await db.execute({
+      sql: `INSERT INTO items (
+        id, name, generic_name, manufacturer_id, category, drug_form,
+        hsn_code, gst_rate_bp, schedule, base_unit, rack_location,
+        reorder_level, reorder_qty, barcode, notes, is_active, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      args: [
+        itemId,
+        cleanName,
+        (payload.genericName || '').trim(),
+        mfrId,
+        (payload.category || 'Medicine').trim(),
+        (payload.drugForm || 'Tablet').trim(),
+        (payload.hsnCode || '3004').trim(),
+        gstRate,
+        payload.schedule || 'none',
+        baseUnit,
+        (payload.rackLocation || '').trim().toUpperCase(),
+        Number(payload.reorderLevel) >= 0 ? Number(payload.reorderLevel) : 20,
+        Number(payload.reorderQty) >= 0 ? Number(payload.reorderQty) : 100,
+        (payload.barcode || '').trim(),
+        (payload.notes || '').trim(),
+        nowIso,
+        nowIso,
+      ],
     });
-    if (existingMfr.rows[0]?.id) {
-      mfrId = String(existingMfr.rows[0].id);
-    } else {
-      mfrId = `mfr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      await db.execute({
-        sql: 'INSERT INTO manufacturers (id, name, is_active, created_at) VALUES (?, ?, 1, ?)',
-        args: [mfrId, cleanMfr, nowIso],
+
+    // Default sale and purchase pack unit
+    const unitId = `u_${itemId}_01`;
+    await db.execute({
+      sql: `INSERT INTO item_units (id, item_id, unit_name, qty_in_base_unit, is_default_sale, is_default_purchase)
+            VALUES (?, ?, ?, ?, 1, 1)`,
+      args: [unitId, itemId, packUnit, packSize],
+    });
+
+    let initialBatchResult = null;
+    if (payload.initialBatch && payload.initialBatch.batchNo && payload.initialBatch.expiryDate) {
+      initialBatchResult = await saveBatch(db, {
+        itemId,
+        batchNo: payload.initialBatch.batchNo,
+        expiryDate: payload.initialBatch.expiryDate,
+        mrpPaise: payload.initialBatch.mrpPaise,
+        mrp: payload.initialBatch.mrp,
+        ptrPaise: payload.initialBatch.ptrPaise,
+        ptr: payload.initialBatch.ptr,
+        quantity: payload.initialBatch.quantity || 0,
+        movementType: 'opening',
       });
     }
-  }
 
-  const itemId = `med_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-  const baseUnit = (payload.baseUnit || 'TAB').trim().toUpperCase();
-  const packSize = Number(payload.packSize) > 0 ? Number(payload.packSize) : 1;
-  const packUnit = (payload.packUnit || (packSize > 1 ? 'STRIP' : baseUnit)).trim().toUpperCase();
-
-  await db.execute({
-    sql: `INSERT INTO items (
-      id, name, generic_name, manufacturer_id, category, drug_form,
-      hsn_code, gst_rate_bp, schedule, base_unit, rack_location,
-      reorder_level, reorder_qty, barcode, notes, is_active, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
-    args: [
-      itemId,
-      cleanName,
-      (payload.genericName || '').trim(),
-      mfrId,
-      (payload.category || 'Medicine').trim(),
-      (payload.drugForm || 'Tablet').trim(),
-      (payload.hsnCode || '3004').trim(),
-      Number(payload.gstRateBp) || 1200,
-      payload.schedule || 'none',
-      baseUnit,
-      (payload.rackLocation || '').trim().toUpperCase(),
-      Number(payload.reorderLevel) >= 0 ? Number(payload.reorderLevel) : 20,
-      Number(payload.reorderQty) >= 0 ? Number(payload.reorderQty) : 100,
-      (payload.barcode || '').trim(),
-      (payload.notes || '').trim(),
-      nowIso,
-      nowIso,
-    ],
+    return {
+      success: true,
+      id: itemId,
+      name: cleanName,
+      manufacturerId: mfrId,
+      initialBatch: initialBatchResult,
+    };
   });
-
-  // Default sale and purchase pack unit
-  const unitId = `u_${itemId}_01`;
-  await db.execute({
-    sql: `INSERT INTO item_units (id, item_id, unit_name, qty_in_base_unit, is_default_sale, is_default_purchase)
-          VALUES (?, ?, ?, ?, 1, 1)`,
-    args: [unitId, itemId, packUnit, packSize],
-  });
-
-  let initialBatchResult = null;
-  if (payload.initialBatch && payload.initialBatch.batchNo && payload.initialBatch.expiryDate) {
-    initialBatchResult = await createOrRestockBatch({
-      itemId,
-      batchNo: payload.initialBatch.batchNo,
-      expiryDate: payload.initialBatch.expiryDate,
-      mrpPaise: payload.initialBatch.mrpPaise,
-      mrp: payload.initialBatch.mrp,
-      ptrPaise: payload.initialBatch.ptrPaise,
-      ptr: payload.initialBatch.ptr,
-      quantity: payload.initialBatch.quantity || 0,
-      movementType: 'opening',
-    });
-  }
-
-  return {
-    success: true,
-    id: itemId,
-    name: cleanName,
-    manufacturerId: mfrId,
-    initialBatch: initialBatchResult,
-  };
 }
 
 export interface UpdateMedicineMasterPayload {
@@ -1336,96 +1437,101 @@ export interface UpdateMedicineMasterPayload {
 }
 
 export async function updateMedicineMaster(id: string, payload: UpdateMedicineMasterPayload) {
-  const db = await ensureDbReady();
-  const existingRes = await db.execute({ sql: `SELECT * FROM items WHERE id = ?`, args: [id] });
-  const existing = existingRes.rows[0];
-  if (!existing) {
-    throw new Error(`Medicine master ${id} not found.`);
-  }
-
-  const nowIso = new Date().toISOString();
-
-  let mfrId = payload.manufacturerId !== undefined ? payload.manufacturerId : existing.manufacturer_id;
-  const cleanMfr = (payload.manufacturerName || '').trim();
-  if (cleanMfr && cleanMfr !== existing.manufacturer_id) {
-    const mfrRes = await db.execute({
-      sql: 'SELECT id FROM manufacturers WHERE LOWER(name) = LOWER(?)',
-      args: [cleanMfr],
-    });
-    if (mfrRes.rows[0]?.id) {
-      mfrId = String(mfrRes.rows[0].id);
-    } else {
-      mfrId = `mfr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      await db.execute({
-        sql: 'INSERT INTO manufacturers (id, name, is_active, created_at) VALUES (?, ?, 1, ?)',
-        args: [mfrId, cleanMfr, nowIso],
-      });
+  return writeTransaction(async (db) => {
+    if (payload.gstRateBp !== undefined &&
+        (!Number.isSafeInteger(payload.gstRateBp) || payload.gstRateBp < 0 || payload.gstRateBp > 10000)) {
+      throw new Error('Enter a valid GST percentage.');
     }
-  }
+    const existingRes = await db.execute({ sql: `SELECT * FROM items WHERE id = ?`, args: [id] });
+    const existing = existingRes.rows[0];
+    if (!existing) {
+      throw new Error(`Medicine master ${id} not found.`);
+    }
 
-  await db.execute({
-    sql: `UPDATE items SET
-      name = COALESCE(?, name),
-      generic_name = COALESCE(?, generic_name),
-      manufacturer_id = ?,
-      category = COALESCE(?, category),
-      drug_form = COALESCE(?, drug_form),
-      hsn_code = COALESCE(?, hsn_code),
-      gst_rate_bp = COALESCE(?, gst_rate_bp),
-      schedule = COALESCE(?, schedule),
-      base_unit = COALESCE(?, base_unit),
-      rack_location = COALESCE(?, rack_location),
-      reorder_level = COALESCE(?, reorder_level),
-      reorder_qty = COALESCE(?, reorder_qty),
-      barcode = COALESCE(?, barcode),
-      notes = COALESCE(?, notes),
-      updated_at = ?
-    WHERE id = ?`,
-    args: [
-      payload.name?.trim() || null,
-      payload.genericName !== undefined ? payload.genericName.trim() : null,
-      mfrId,
-      payload.category?.trim() || null,
-      payload.drugForm?.trim() || null,
-      payload.hsnCode?.trim() || null,
-      payload.gstRateBp !== undefined ? Number(payload.gstRateBp) : null,
-      payload.schedule || null,
-      payload.baseUnit?.trim().toUpperCase() || null,
-      payload.rackLocation !== undefined ? payload.rackLocation.trim().toUpperCase() : null,
-      payload.reorderLevel !== undefined ? Number(payload.reorderLevel) : null,
-      payload.reorderQty !== undefined ? Number(payload.reorderQty) : null,
-      payload.barcode !== undefined ? payload.barcode.trim() : null,
-      payload.notes !== undefined ? payload.notes.trim() : null,
-      nowIso,
-      id,
-    ],
+    const nowIso = new Date().toISOString();
+
+    let mfrId = payload.manufacturerId !== undefined ? payload.manufacturerId : existing.manufacturer_id;
+    const cleanMfr = (payload.manufacturerName || '').trim();
+    if (cleanMfr && cleanMfr !== existing.manufacturer_id) {
+      const mfrRes = await db.execute({
+        sql: 'SELECT id FROM manufacturers WHERE LOWER(name) = LOWER(?)',
+        args: [cleanMfr],
+      });
+      if (mfrRes.rows[0]?.id) {
+        mfrId = String(mfrRes.rows[0].id);
+      } else {
+        mfrId = `mfr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        await db.execute({
+          sql: 'INSERT INTO manufacturers (id, name, is_active, created_at) VALUES (?, ?, 1, ?)',
+          args: [mfrId, cleanMfr, nowIso],
+        });
+      }
+    }
+
+    await db.execute({
+      sql: `UPDATE items SET
+        name = COALESCE(?, name),
+        generic_name = COALESCE(?, generic_name),
+        manufacturer_id = ?,
+        category = COALESCE(?, category),
+        drug_form = COALESCE(?, drug_form),
+        hsn_code = COALESCE(?, hsn_code),
+        gst_rate_bp = COALESCE(?, gst_rate_bp),
+        schedule = COALESCE(?, schedule),
+        base_unit = COALESCE(?, base_unit),
+        rack_location = COALESCE(?, rack_location),
+        reorder_level = COALESCE(?, reorder_level),
+        reorder_qty = COALESCE(?, reorder_qty),
+        barcode = COALESCE(?, barcode),
+        notes = COALESCE(?, notes),
+        updated_at = ?
+      WHERE id = ?`,
+      args: [
+        payload.name?.trim() || null,
+        payload.genericName !== undefined ? payload.genericName.trim() : null,
+        mfrId,
+        payload.category?.trim() || null,
+        payload.drugForm?.trim() || null,
+        payload.hsnCode?.trim() || null,
+        payload.gstRateBp !== undefined ? Number(payload.gstRateBp) : null,
+        payload.schedule || null,
+        payload.baseUnit?.trim().toUpperCase() || null,
+        payload.rackLocation !== undefined ? payload.rackLocation.trim().toUpperCase() : null,
+        payload.reorderLevel !== undefined ? Number(payload.reorderLevel) : null,
+        payload.reorderQty !== undefined ? Number(payload.reorderQty) : null,
+        payload.barcode !== undefined ? payload.barcode.trim() : null,
+        payload.notes !== undefined ? payload.notes.trim() : null,
+        nowIso,
+        id,
+      ],
+    });
+
+    // Update pack unit / pack size if specified
+    if (payload.packSize !== undefined || payload.packUnit !== undefined) {
+      const unitCheck = await db.execute({
+        sql: `SELECT id, unit_name, qty_in_base_unit FROM item_units WHERE item_id = ? AND is_default_sale = 1`,
+        args: [id],
+      });
+      const currentUnit = unitCheck.rows[0];
+      const newUnitName = String(payload.packUnit || currentUnit?.unit_name || 'STRIP').trim().toUpperCase();
+      const newPackSize = Number(payload.packSize) > 0 ? Number(payload.packSize) : Number(currentUnit?.qty_in_base_unit || 1);
+
+      if (currentUnit) {
+        await db.execute({
+          sql: `UPDATE item_units SET unit_name = ?, qty_in_base_unit = ? WHERE id = ?`,
+          args: [newUnitName, newPackSize, currentUnit.id],
+        });
+      } else {
+        await db.execute({
+          sql: `INSERT INTO item_units (id, item_id, unit_name, qty_in_base_unit, is_default_sale, is_default_purchase)
+                VALUES (?, ?, ?, ?, 1, 1)`,
+          args: [`u_${id}_01`, id, newUnitName, newPackSize],
+        });
+      }
+    }
+
+    return { success: true, id };
   });
-
-  // Update pack unit / pack size if specified
-  if (payload.packSize !== undefined || payload.packUnit !== undefined) {
-    const unitCheck = await db.execute({
-      sql: `SELECT id, unit_name, qty_in_base_unit FROM item_units WHERE item_id = ? AND is_default_sale = 1`,
-      args: [id],
-    });
-    const currentUnit = unitCheck.rows[0];
-    const newUnitName = String(payload.packUnit || currentUnit?.unit_name || 'STRIP').trim().toUpperCase();
-    const newPackSize = Number(payload.packSize) > 0 ? Number(payload.packSize) : Number(currentUnit?.qty_in_base_unit || 1);
-
-    if (currentUnit) {
-      await db.execute({
-        sql: `UPDATE item_units SET unit_name = ?, qty_in_base_unit = ? WHERE id = ?`,
-        args: [newUnitName, newPackSize, currentUnit.id],
-      });
-    } else {
-      await db.execute({
-        sql: `INSERT INTO item_units (id, item_id, unit_name, qty_in_base_unit, is_default_sale, is_default_purchase)
-              VALUES (?, ?, ?, ?, 1, 1)`,
-        args: [`u_${id}_01`, id, newUnitName, newPackSize],
-      });
-    }
-  }
-
-  return { success: true, id };
 }
 
 // ----------------------------------------------------------------------------
@@ -1445,7 +1551,10 @@ export interface CreateOrRestockBatchPayload {
 }
 
 export async function createOrRestockBatch(payload: CreateOrRestockBatchPayload) {
-  const db = await ensureDbReady();
+  return writeTransaction((db) => saveBatch(db, payload));
+}
+
+async function saveBatch(db: Transaction, payload: CreateOrRestockBatchPayload) {
   if (!payload.itemId) throw new Error('Item ID is required.');
   const cleanBatchNo = (payload.batchNo || '').trim().toUpperCase();
   if (!cleanBatchNo) throw new Error('Batch number is required.');
@@ -1458,7 +1567,11 @@ export async function createOrRestockBatch(payload: CreateOrRestockBatchPayload)
 
   const mrpPaise = payload.mrpPaise ?? (payload.mrp !== undefined ? rupeesToPaise(payload.mrp) : 0);
   const ptrPaise = payload.ptrPaise ?? (payload.ptr !== undefined ? rupeesToPaise(payload.ptr) : 0);
-  const qty = Number(payload.quantity) || 0;
+  const qty = Number(payload.quantity ?? 0);
+  if (!Number.isSafeInteger(qty) || qty < 0) throw new Error('Enter a non-negative whole stock quantity.');
+  if (![mrpPaise, ptrPaise].every((value) => Number.isSafeInteger(value) && value >= 0)) {
+    throw new Error('Enter valid non-negative batch prices.');
+  }
   const nowIso = new Date().toISOString();
 
   // Check if batch already exists for this item with matching batch_no and mrp
@@ -1502,7 +1615,7 @@ export async function createOrRestockBatch(payload: CreateOrRestockBatchPayload)
         moveType === 'opening' ? 'opening' : 'STOCK_ADJUSTMENT',
         `BATCH-${cleanBatchNo}`,
         nowIso,
-        'user_pharmacist',
+        null,
       ],
     });
   }
@@ -1522,64 +1635,65 @@ export interface UpdateBatchDetailsPayload {
 }
 
 export async function updateBatchDetails(batchId: string, payload: UpdateBatchDetailsPayload) {
-  const db = await ensureDbReady();
-  const bRes = await db.execute({
-    sql: `SELECT b.*, COALESCE(SUM(sm.qty_base_signed), 0) as current_qty_base
-          FROM batches b
-          LEFT JOIN stock_movements sm ON sm.batch_id = b.id
-          WHERE b.id = ?
-          GROUP BY b.id`,
-    args: [batchId],
-  });
-  const b = bRes.rows[0];
-  if (!b) throw new Error(`Batch ${batchId} not found.`);
+  return writeTransaction(async (db) => {
+    const bRes = await db.execute({
+      sql: `SELECT b.*, COALESCE(SUM(sm.qty_base_signed), 0) as current_qty_base
+            FROM batches b
+            LEFT JOIN stock_movements sm ON sm.batch_id = b.id
+            WHERE b.id = ?
+            GROUP BY b.id`,
+      args: [batchId],
+    });
+    const b = bRes.rows[0];
+    if (!b) throw new Error(`Batch ${batchId} not found.`);
 
-  const nowIso = new Date().toISOString();
-  let diff = 0;
+    const nowIso = new Date().toISOString();
+    let diff = 0;
 
-  // Direct physical stock quantity correction
-  if (payload.currentStock !== undefined) {
-    const currentQty = Number(b.current_qty_base || 0);
-    const targetQty = Number(payload.currentStock);
-    diff = targetQty - currentQty;
+    // Direct physical stock quantity correction
+    if (payload.currentStock !== undefined) {
+      const currentQty = Number(b.current_qty_base || 0);
+      const targetQty = Number(payload.currentStock);
+      diff = targetQty - currentQty;
 
-    if (diff !== 0) {
-      const smId = `sm_adj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      await db.execute({
-        sql: `INSERT INTO stock_movements (
-          id, item_id, batch_id, qty_base_signed, movement_type, ref_doc_type, ref_doc_id, created_at, user_id
-        ) VALUES (?, ?, ?, ?, 'adjustment', 'STOCK_ADJUSTMENT', ?, ?, ?)`,
-        args: [
-          smId,
-          b.item_id,
-          batchId,
-          diff,
-          payload.reason || 'DIRECT_PHYSICAL_COUNT_AUDIT',
-          nowIso,
-          'user_pharmacist',
-        ],
-      });
+      if (diff !== 0) {
+        const smId = `sm_adj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        await db.execute({
+          sql: `INSERT INTO stock_movements (
+            id, item_id, batch_id, qty_base_signed, movement_type, ref_doc_type, ref_doc_id, created_at, user_id
+          ) VALUES (?, ?, ?, ?, 'adjustment', 'STOCK_ADJUSTMENT', ?, ?, ?)`,
+          args: [
+            smId,
+            b.item_id,
+            batchId,
+            diff,
+            payload.reason || 'DIRECT_PHYSICAL_COUNT_AUDIT',
+            nowIso,
+            null,
+          ],
+        });
+      }
     }
-  }
 
-  // Update batch metadata
-  const cleanBatchNo = payload.batchNo ? payload.batchNo.trim().toUpperCase() : String(b.batch_no);
-  let isoExpiry = String(b.expiry_date);
-  if (payload.expiryDate) {
-    const parsed = parseExpiryInput(payload.expiryDate);
-    if (parsed.valid && parsed.isoExpiryDate) {
-      isoExpiry = parsed.isoExpiryDate;
+    // Update batch metadata
+    const cleanBatchNo = payload.batchNo ? payload.batchNo.trim().toUpperCase() : String(b.batch_no);
+    let isoExpiry = String(b.expiry_date);
+    if (payload.expiryDate) {
+      const parsed = parseExpiryInput(payload.expiryDate);
+      if (parsed.valid && parsed.isoExpiryDate) {
+        isoExpiry = parsed.isoExpiryDate;
+      }
     }
-  }
-  const mrpPaise = payload.mrpPaise ?? (payload.mrp !== undefined ? rupeesToPaise(payload.mrp) : Number(b.mrp_paise));
-  const ptrPaise = payload.ptrPaise ?? (payload.ptr !== undefined ? rupeesToPaise(payload.ptr) : Number(b.ptr_paise));
+    const mrpPaise = payload.mrpPaise ?? (payload.mrp !== undefined ? rupeesToPaise(payload.mrp) : Number(b.mrp_paise));
+    const ptrPaise = payload.ptrPaise ?? (payload.ptr !== undefined ? rupeesToPaise(payload.ptr) : Number(b.ptr_paise));
 
-  await db.execute({
-    sql: `UPDATE batches SET batch_no = ?, expiry_date = ?, mrp_paise = ?, ptr_paise = ? WHERE id = ?`,
-    args: [cleanBatchNo, isoExpiry, mrpPaise, ptrPaise, batchId],
+    await db.execute({
+      sql: `UPDATE batches SET batch_no = ?, expiry_date = ?, mrp_paise = ?, ptr_paise = ? WHERE id = ?`,
+      args: [cleanBatchNo, isoExpiry, mrpPaise, ptrPaise, batchId],
+    });
+
+    return { success: true, batchId, stockDifference: diff };
   });
-
-  return { success: true, batchId, stockDifference: diff };
 }
 
 // ----------------------------------------------------------------------------
@@ -1821,7 +1935,7 @@ export async function getPurchasesCatalog() {
       baseUnit: String(i.base_unit),
       saleUnit: u.unitName,
       packSize: u.packSize,
-      gstRateBp: Number(i.gst_rate_bp || 1200),
+      gstRateBp: Number(i.gst_rate_bp ?? 1200),
     };
   });
 
@@ -1852,165 +1966,185 @@ export interface CommitPurchasePayload {
 }
 
 export async function commitPurchaseInvoice(payload: CommitPurchasePayload) {
-  const db = await ensureDbReady();
-  const nowIso = new Date().toISOString();
+  return writeTransaction(async (db) => {
+    const nowIso = new Date().toISOString();
 
-  if (!payload.supplierId) throw new Error('Supplier is required.');
-  if (!payload.supplierInvoiceNo.trim()) throw new Error('Supplier Invoice Number is required.');
-  if (!payload.lines || payload.lines.length === 0) throw new Error('Add at least one item line.');
+    if (!payload.supplierId) throw new Error('Supplier is required.');
+    if (!payload.supplierInvoiceNo?.trim()) throw new Error('Supplier Invoice Number is required.');
+    if (!payload.lines || payload.lines.length === 0) throw new Error('Add at least one item line.');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(payload.invoiceDate) ||
+        new Date(payload.invoiceDate).toString() === 'Invalid Date' ||
+        new Date(payload.invoiceDate).toISOString().slice(0, 10) !== payload.invoiceDate) {
+      throw new Error('Enter the supplier invoice date.');
+    }
 
-  // Verify non-duplicate invoice no
-  const dupCheck = await db.execute({
-    sql: `SELECT id FROM purchase_invoices WHERE supplier_id = ? AND supplier_invoice_no = ? AND status = 'posted'`,
-    args: [payload.supplierId, payload.supplierInvoiceNo.trim()],
-  });
-  if (dupCheck.rows.length > 0) {
-    throw new Error(`Duplicate invoice "${payload.supplierInvoiceNo}" for this supplier.`);
-  }
-
-  const shopRes = await db.execute(`SELECT state_code FROM shop_profile WHERE id = 1`);
-  const shopState = String(shopRes.rows[0]?.state_code || '29');
-
-  const supRes = await db.execute({ sql: `SELECT state_code, name FROM parties WHERE id = ?`, args: [payload.supplierId] });
-  const supState = String(supRes.rows[0]?.state_code || shopState);
-  const supplierName = String(supRes.rows[0]?.name || 'Supplier');
-
-  const purId = `pur_${Date.now()}`;
-  const entryCountRes = await db.execute(`SELECT COUNT(*) as cnt FROM purchase_invoices`);
-  const entryNo = `PUR-${new Date().getFullYear()}-${String(Number(entryCountRes.rows[0]?.cnt || 0) + 1).padStart(4, '0')}`;
-
-  const lineTaxes: any[] = [];
-  const processedLines: any[] = [];
-
-  for (const line of payload.lines) {
-    const ptrPaise = rupeesToPaise(line.ptrRupees);
-    const mrpPaise = rupeesToPaise(line.mrpRupees);
-    if (mrpPaise <= 0) throw new Error(`MRP must be greater than 0.`);
-
-    // Find or create batch
-    const cleanBatchNo = line.batchNo.trim().toUpperCase();
-    let batchRes = await db.execute({
-      sql: `SELECT id, ptr_paise FROM batches WHERE item_id = ? AND batch_no = ? AND mrp_paise = ?`,
-      args: [line.itemId, cleanBatchNo, mrpPaise],
+    // Verify non-duplicate invoice no
+    const dupCheck = await db.execute({
+      sql: `SELECT id FROM purchase_invoices WHERE supplier_id = ? AND supplier_invoice_no = ? AND status = 'posted'`,
+      args: [payload.supplierId, payload.supplierInvoiceNo.trim()],
     });
+    if (dupCheck.rows.length > 0) {
+      throw new Error(`Duplicate invoice "${payload.supplierInvoiceNo}" for this supplier.`);
+    }
 
-    let batchId = batchRes.rows[0]?.id ? String(batchRes.rows[0].id) : '';
-    if (!batchId) {
-      batchId = `bat_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      await db.execute({
-        sql: `INSERT INTO batches (
-          id, item_id, batch_no, expiry_date, mrp_paise, ptr_paise, pts_paise, purchase_rate_paise, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        args: [batchId, line.itemId, cleanBatchNo, line.expiryDate, mrpPaise, ptrPaise, ptrPaise, ptrPaise, nowIso],
+    const shopRes = await db.execute(`SELECT state_code FROM shop_profile WHERE id = 1`);
+    const shopState = String(shopRes.rows[0]?.state_code || '29');
+
+    const supRes = await db.execute({ sql: `SELECT state_code, name FROM parties WHERE id = ? AND is_active = 1 AND type IN ('supplier', 'both')`, args: [payload.supplierId] });
+    if (!supRes.rows[0]) throw new Error('Select an active supplier.');
+    const supState = String(supRes.rows[0]?.state_code || shopState);
+    const supplierName = String(supRes.rows[0]?.name || 'Supplier');
+
+    const purId = `pur_${Date.now()}`;
+    const entryCountRes = await db.execute(`SELECT COUNT(*) as cnt FROM purchase_invoices`);
+    const entryNo = `PUR-${new Date().getFullYear()}-${String(Number(entryCountRes.rows[0]?.cnt || 0) + 1).padStart(4, '0')}`;
+
+    const lineTaxes: any[] = [];
+    const processedLines: any[] = [];
+
+    for (const line of payload.lines) {
+      const cleanBatchNo = line.batchNo?.trim().toUpperCase();
+      const expiration = parseExpiryInput(line.expiryDate);
+      const freePacks = line.freePacks ?? 0;
+      if (!cleanBatchNo || !expiration.isoExpiryDate) throw new Error('Enter the batch number and expiry for every item.');
+      if (!Number.isSafeInteger(line.qtyPacks) || line.qtyPacks <= 0 || !Number.isSafeInteger(freePacks) || freePacks < 0) {
+        throw new Error('Enter a positive billed pack count and a non-negative free pack count.');
+      }
+      if (typeof line.ptrRupees !== 'number' || !Number.isFinite(line.ptrRupees) || line.ptrRupees < 0 ||
+          typeof line.mrpRupees !== 'number' || !Number.isFinite(line.mrpRupees)) {
+        throw new Error('Enter the batch PTR and MRP from the supplier invoice.');
+      }
+      if (!Number.isSafeInteger(line.gstRateBp) || line.gstRateBp < 0 || line.gstRateBp > 10000) {
+        throw new Error('Enter a valid GST rate for every item.');
+      }
+      const ptrPaise = rupeesToPaise(line.ptrRupees);
+      const mrpPaise = rupeesToPaise(line.mrpRupees);
+      if (mrpPaise <= 0) throw new Error(`MRP must be greater than 0.`);
+
+      // Find or create batch
+      let batchRes = await db.execute({
+        sql: `SELECT id, ptr_paise FROM batches WHERE item_id = ? AND batch_no = ? AND mrp_paise = ?`,
+        args: [line.itemId, cleanBatchNo, mrpPaise],
+      });
+
+      let batchId = batchRes.rows[0]?.id ? String(batchRes.rows[0].id) : '';
+      if (!batchId) {
+        batchId = `bat_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        await db.execute({
+          sql: `INSERT INTO batches (
+            id, item_id, batch_no, expiry_date, mrp_paise, ptr_paise, pts_paise, purchase_rate_paise, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          args: [batchId, line.itemId, cleanBatchNo, expiration.isoExpiryDate, mrpPaise, ptrPaise, ptrPaise, ptrPaise, nowIso],
+        });
+      }
+
+      const unitRes = await db.execute({ sql: `SELECT qty_in_base_unit FROM item_units WHERE item_id = ? AND is_default_sale = 1`, args: [line.itemId] });
+      const packSize = Number(unitRes.rows[0]?.qty_in_base_unit || 1);
+
+      // Compute line GST on BILLED units only
+      const tax = computeLineTax({
+        qty: line.qtyPacks,
+        ratePaise: ptrPaise,
+        discountPctBp: Math.round((line.discountPct || 0) * 100),
+        gstRateBp: line.gstRateBp,
+        taxInclusive: false,
+        shopStateCode: shopState,
+        partyStateCode: supState,
+      });
+      lineTaxes.push(tax);
+
+      const billedBase = line.qtyPacks * packSize;
+      const freeBase = freePacks * packSize;
+
+      processedLines.push({
+        itemId: line.itemId,
+        batchId,
+        billedBase,
+        freeBase,
+        totalBase: billedBase + freeBase,
+        ptrPaise,
+        mrpPaise,
+        discountPctBp: Math.round((line.discountPct || 0) * 100),
+        gstRateBp: line.gstRateBp,
+        tax,
       });
     }
 
-    const unitRes = await db.execute({ sql: `SELECT qty_in_base_unit FROM item_units WHERE item_id = ? AND is_default_sale = 1`, args: [line.itemId] });
-    const packSize = Number(unitRes.rows[0]?.qty_in_base_unit || 1);
-
-    // Compute line GST on BILLED units only
-    const tax = computeLineTax({
-      qty: line.qtyPacks,
-      ratePaise: ptrPaise,
-      discountPctBp: Math.round((line.discountPct || 0) * 100),
-      gstRateBp: line.gstRateBp,
-      taxInclusive: false,
-      shopStateCode: shopState,
-      partyStateCode: supState,
-    });
-    lineTaxes.push(tax);
-
-    const billedBase = line.qtyPacks * packSize;
-    const freeBase = (line.freePacks || 0) * packSize;
-
-    processedLines.push({
-      itemId: line.itemId,
-      batchId,
-      billedBase,
-      freeBase,
-      totalBase: billedBase + freeBase,
-      ptrPaise,
-      mrpPaise,
-      discountPctBp: Math.round((line.discountPct || 0) * 100),
-      gstRateBp: line.gstRateBp,
-      tax,
-    });
-  }
-
-  const summary = summarizeInvoiceTax(lineTaxes);
-  const paidPaise = payload.paymentMode === 'credit' ? 0 : summary.totalPaise;
-
-  await db.execute({
-    sql: `INSERT INTO purchase_invoices (
-      id, supplier_id, supplier_invoice_no, invoice_date, entry_no, subtotal_paise,
-      discount_paise, cgst_paise, sgst_paise, igst_paise, round_off_paise, total_paise,
-      payment_mode, paid_paise, status, notes, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'posted', '', ?)`,
-    args: [
-      purId,
-      payload.supplierId,
-      payload.supplierInvoiceNo.trim(),
-      payload.invoiceDate,
-      entryNo,
-      summary.subtotalPaise,
-      summary.discountPaise,
-      summary.cgstPaise,
-      summary.sgstPaise,
-      summary.igstPaise,
-      summary.roundOffPaise,
-      summary.totalPaise,
-      payload.paymentMode,
-      paidPaise,
-      nowIso,
-    ],
-  });
-
-  for (let idx = 0; idx < processedLines.length; idx++) {
-    const l = processedLines[idx];
-    const piId = `pi_${Date.now()}_${idx}`;
+    const summary = summarizeInvoiceTax(lineTaxes);
+    const paidPaise = payload.paymentMode === 'credit' ? 0 : summary.totalPaise;
 
     await db.execute({
-      sql: `INSERT INTO purchase_items (
-        id, purchase_id, item_id, batch_id, qty_billed, qty_free, rate_paise, mrp_paise,
-        discount_pct_bp, gst_rate_bp, taxable_paise, tax_paise, line_total_paise
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      sql: `INSERT INTO purchase_invoices (
+        id, supplier_id, supplier_invoice_no, invoice_date, entry_no, subtotal_paise,
+        discount_paise, cgst_paise, sgst_paise, igst_paise, round_off_paise, total_paise,
+        payment_mode, paid_paise, status, notes, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'posted', '', ?)`,
       args: [
-        piId,
         purId,
-        l.itemId,
-        l.batchId,
-        l.billedBase,
-        l.freeBase,
-        l.ptrPaise,
-        l.mrpPaise,
-        l.discountPctBp,
-        l.gstRateBp,
-        l.tax.taxablePaise,
-        l.tax.taxPaise,
-        l.tax.lineTotalPaise,
+        payload.supplierId,
+        payload.supplierInvoiceNo.trim(),
+        payload.invoiceDate,
+        entryNo,
+        summary.subtotalPaise,
+        summary.discountPaise,
+        summary.cgstPaise,
+        summary.sgstPaise,
+        summary.igstPaise,
+        summary.roundOffPaise,
+        summary.totalPaise,
+        payload.paymentMode,
+        paidPaise,
+        nowIso,
       ],
     });
 
-    // Stock Movement (Billed + Free Bonus increment stock)
-    await db.execute({
-      sql: `INSERT INTO stock_movements (
-        id, item_id, batch_id, qty_base_signed, movement_type, ref_doc_type, ref_doc_id, created_at
-      ) VALUES (?, ?, ?, ?, 'purchase', 'PURCHASE', ?, ?)`,
-      args: [`sm_pur_${Date.now()}_${idx}`, l.itemId, l.batchId, l.totalBase, purId, nowIso],
-    });
-  }
+    for (let idx = 0; idx < processedLines.length; idx++) {
+      const l = processedLines[idx];
+      const piId = `pi_${Date.now()}_${idx}`;
 
-  // Credit ledger entry
-  if (payload.paymentMode === 'credit') {
-    await db.execute({
-      sql: `INSERT INTO ledger_entries (
-        id, party_id, date, doc_type, doc_id, debit_paise, credit_paise, narration
-      ) VALUES (?, ?, ?, 'PURCHASE_INVOICE', ?, 0, ?, ?)`,
-      args: [`le_${Date.now()}`, payload.supplierId, payload.invoiceDate, entryNo, summary.totalPaise, `Purchase Inv #${payload.supplierInvoiceNo}`],
-    });
-  }
+      await db.execute({
+        sql: `INSERT INTO purchase_items (
+          id, purchase_id, item_id, batch_id, qty_billed, qty_free, rate_paise, mrp_paise,
+          discount_pct_bp, gst_rate_bp, taxable_paise, tax_paise, line_total_paise
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        args: [
+          piId,
+          purId,
+          l.itemId,
+          l.batchId,
+          l.billedBase,
+          l.freeBase,
+          l.ptrPaise,
+          l.mrpPaise,
+          l.discountPctBp,
+          l.gstRateBp,
+          l.tax.taxablePaise,
+          l.tax.taxPaise,
+          l.tax.lineTotalPaise,
+        ],
+      });
 
-  return { purId, entryNo, totalPaise: summary.totalPaise };
+      // Stock Movement (Billed + Free Bonus increment stock)
+      await db.execute({
+        sql: `INSERT INTO stock_movements (
+          id, item_id, batch_id, qty_base_signed, movement_type, ref_doc_type, ref_doc_id, created_at
+        ) VALUES (?, ?, ?, ?, 'purchase', 'PURCHASE', ?, ?)`,
+        args: [`sm_pur_${Date.now()}_${idx}`, l.itemId, l.batchId, l.totalBase, purId, nowIso],
+      });
+    }
+
+    // Credit ledger entry
+    if (payload.paymentMode === 'credit') {
+      await db.execute({
+        sql: `INSERT INTO ledger_entries (
+          id, party_id, date, doc_type, doc_id, debit_paise, credit_paise, narration
+        ) VALUES (?, ?, ?, 'PURCHASE_INVOICE', ?, 0, ?, ?)`,
+        args: [`le_${Date.now()}`, payload.supplierId, payload.invoiceDate, entryNo, summary.totalPaise, `Purchase Inv #${payload.supplierInvoiceNo}`],
+      });
+    }
+
+    return { purId, entryNo, totalPaise: summary.totalPaise };
+  });
 }
 
 // ----------------------------------------------------------------------------
@@ -2069,7 +2203,7 @@ export async function getComplianceRegister(filters: {
 export async function getGstReports() {
   const db = await ensureDbReady();
   const shopRes = await db.execute(`SELECT gstin, name, state_code FROM shop_profile WHERE id = 1`);
-  const shop = shopRes.rows[0] || { gstin: '29AABCU9603R1ZM', name: 'PharmaPilot', state_code: '29' };
+  const shop = shopRes.rows[0] || { gstin: '', name: '', state_code: '' };
 
   // Outward Sales (GSTR-1)
   const salesRes = await db.execute(`
@@ -2208,132 +2342,168 @@ export async function commitImportJob(params: {
     gstRateBp?: number;
     schedule?: string;
     rack?: string;
+    phone?: string;
+    address?: string;
+    email?: string;
+    stateCode?: string;
+    gstin?: string;
+    drugLicense?: string;
   }>;
 }) {
-  const db = await ensureDbReady();
-  const nowIso = new Date().toISOString();
-  const createdIds: { items: string[]; batches: string[]; movements: string[] } = {
-    items: [],
-    batches: [],
-    movements: [],
-  };
+  const openingStock = params.type === 'Opening Stock';
+  const partyType = params.type === 'Customer Master' ? 'customer' :
+    params.type === 'Supplier Master' ? 'supplier' : undefined;
+  if (!openingStock && !partyType && params.type !== 'Medicine Master') throw new Error('Unknown migration target.');
+  if (!params.rows.length || params.rows.length > 10000) throw new Error('Provide between 1 and 10,000 rows.');
+  return writeTransaction(async (db) => {
+    const nowIso = new Date().toISOString();
+    const createdIds = { items: [] as string[], batches: [] as string[], movements: [] as string[], parties: [] as string[] };
+    const jobId = `imp_${randomUUID()}`;
+    const shop = partyType ? await db.execute('SELECT state_code FROM shop_profile WHERE id = 1') : undefined;
 
-  for (const r of params.rows) {
-    const mfrName = (r.manufacturer || 'General Pharma').trim();
-    let mfrRes = await db.execute({ sql: `SELECT id FROM manufacturers WHERE name = ?`, args: [mfrName] });
-    let mfrId = mfrRes.rows[0]?.id ? String(mfrRes.rows[0].id) : '';
-    if (!mfrId) {
-      mfrId = `mfr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      await db.execute({ sql: `INSERT INTO manufacturers (id, name, is_active) VALUES (?, ?, 1)`, args: [mfrId, mfrName] });
+    for (const r of params.rows) {
+      if (!r.name?.trim()) throw new Error('Product or party name is required.');
+      if (partyType) {
+        const partyId = `pty_${randomUUID()}`;
+        const state = r.stateCode || String(shop?.rows[0]?.state_code || '09');
+        if (!/^\d{2}$/.test(state)) throw new Error(`Invalid state code for ${r.name}.`);
+        await db.execute({
+          sql: `INSERT INTO parties (id, type, name, phone, address, email, state_code, gstin, drug_license_no)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          args: [partyId, partyType, r.name.trim(), r.phone || '', r.address || '', r.email || '',
+            state, r.gstin || '', r.drugLicense || ''],
+        });
+        createdIds.parties.push(partyId);
+        continue;
+      }
+      const pack = parsePackString(r.packing || '1x10');
+      const mfrName = (r.manufacturer || 'General Pharma').trim();
+      const mfrRes = await db.execute({ sql: `SELECT id FROM manufacturers WHERE name = ?`, args: [mfrName] });
+      let mfrId = mfrRes.rows[0]?.id ? String(mfrRes.rows[0].id) : '';
+      if (!mfrId) {
+        mfrId = `mfr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        await db.execute({ sql: `INSERT INTO manufacturers (id, name, is_active) VALUES (?, ?, 1)`, args: [mfrId, mfrName] });
+      }
+
+      const itemRes = await db.execute({ sql: `SELECT id FROM items WHERE name = ? AND manufacturer_id = ?`, args: [r.name.trim(), mfrId] });
+      let itemId = itemRes.rows[0]?.id ? String(itemRes.rows[0].id) : '';
+      if (!itemId) {
+        itemId = `itm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        await db.execute({
+          sql: `INSERT INTO items (
+            id, name, generic_name, manufacturer_id, category, drug_form, hsn_code, gst_rate_bp,
+            schedule, base_unit, rack_location, reorder_level, reorder_qty, barcode, is_active, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, 'Medicine', 'Tablet', ?, ?, ?, ?, ?, 20, 100, '', 1, ?, ?)`,
+          args: [
+            itemId,
+            r.name.trim(),
+            r.genericName || '',
+            mfrId,
+            r.hsn || '3004',
+            r.gstRateBp ?? 1200,
+            r.schedule || 'none',
+            pack.baseUnit,
+            r.rack || 'R-01',
+            nowIso,
+            nowIso,
+          ],
+        });
+        createdIds.items.push(itemId);
+
+        // Default unit
+        await db.execute({
+          sql: `INSERT INTO item_units (id, item_id, unit_name, qty_in_base_unit, is_default_sale, is_default_purchase)
+                VALUES (?, ?, ?, ?, 1, 1)`,
+          args: [`u_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`, itemId, pack.saleUnitName, pack.qtyInBaseUnit],
+        });
+      }
+
+      if (!openingStock) continue;
+      const batchNo = r.batchNo?.trim().toUpperCase();
+      const expiry = parseExpiryInput(r.expiryDate);
+      if (!batchNo || !expiry.valid || !Number.isSafeInteger(r.mrpPaise) || r.mrpPaise < 1 ||
+        !Number.isSafeInteger(r.ptrPaise) || r.ptrPaise < 0 || !Number.isSafeInteger(r.qtyBase) || r.qtyBase < 0) {
+        throw new Error(`Invalid opening stock values for ${r.name}.`);
+      }
+      const batchRes = await db.execute({
+        sql: `SELECT id FROM batches WHERE item_id = ? AND batch_no = ? AND mrp_paise = ?`,
+        args: [itemId, batchNo, r.mrpPaise],
+      });
+      let batchId = batchRes.rows[0]?.id ? String(batchRes.rows[0].id) : '';
+      if (!batchId) {
+        batchId = `bat_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        await db.execute({
+          sql: `INSERT INTO batches (
+            id, item_id, batch_no, expiry_date, mrp_paise, ptr_paise, pts_paise, purchase_rate_paise, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          args: [batchId, itemId, batchNo, expiry.isoExpiryDate!, r.mrpPaise, r.ptrPaise, r.ptrPaise, r.ptrPaise, nowIso],
+        });
+        createdIds.batches.push(batchId);
+      }
+
+      if (r.qtyBase > 0) {
+        const smId = `sm_imp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        await db.execute({
+          sql: `INSERT INTO stock_movements (
+            id, item_id, batch_id, qty_base_signed, movement_type, ref_doc_type, ref_doc_id, created_at
+          ) VALUES (?, ?, ?, ?, 'opening', 'IMPORT', ?, ?)`,
+          args: [smId, itemId, batchId, r.qtyBase, jobId, nowIso],
+        });
+        createdIds.movements.push(smId);
+      }
     }
 
-    let itemRes = await db.execute({ sql: `SELECT id FROM items WHERE name = ?`, args: [r.name.trim()] });
-    let itemId = itemRes.rows[0]?.id ? String(itemRes.rows[0].id) : '';
-    if (!itemId) {
-      itemId = `itm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      await db.execute({
-        sql: `INSERT INTO items (
-          id, name, generic_name, manufacturer_id, category, drug_form, hsn_code, gst_rate_bp,
-          schedule, base_unit, rack_location, reorder_level, reorder_qty, barcode, is_active, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, 'Medicine', 'Tablet', ?, ?, ?, 'TAB', ?, 20, 100, '', 1, ?, ?)`,
-        args: [
-          itemId,
-          r.name.trim(),
-          r.genericName || '',
-          mfrId,
-          r.hsn || '3004',
-          r.gstRateBp || 1200,
-          r.schedule || 'none',
-          r.rack || 'R-01',
-          nowIso,
-          nowIso,
-        ],
-      });
-      createdIds.items.push(itemId);
-
-      // Default unit
-      await db.execute({
-        sql: `INSERT INTO item_units (id, item_id, unit_name, qty_in_base_unit, is_default_sale, is_default_purchase)
-              VALUES (?, ?, 'STRIP', 10, 1, 1)`,
-        args: [`u_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`, itemId],
-      });
-    }
-
-    const batchNo = r.batchNo.trim().toUpperCase() || 'OPEN-01';
-    let batchRes = await db.execute({
-      sql: `SELECT id FROM batches WHERE item_id = ? AND batch_no = ? AND mrp_paise = ?`,
-      args: [itemId, batchNo, r.mrpPaise],
+    await db.execute({
+      sql: `INSERT INTO import_jobs (
+        id, type, filename, mapping_json, total_rows, ok_rows, failed_rows, status, created_ids_json, created_at
+      ) VALUES (?, ?, ?, '{}', ?, ?, 0, 'committed', ?, ?)`,
+      args: [jobId, params.type, params.filename, params.rows.length, params.rows.length, JSON.stringify(createdIds), nowIso],
     });
-    let batchId = batchRes.rows[0]?.id ? String(batchRes.rows[0].id) : '';
-    if (!batchId) {
-      batchId = `bat_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      await db.execute({
-        sql: `INSERT INTO batches (
-          id, item_id, batch_no, expiry_date, mrp_paise, ptr_paise, pts_paise, purchase_rate_paise, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        args: [batchId, itemId, batchNo, r.expiryDate, r.mrpPaise, r.ptrPaise, r.ptrPaise, r.ptrPaise, nowIso],
-      });
-      createdIds.batches.push(batchId);
-    }
 
-    if (r.qtyBase > 0) {
-      const smId = `sm_imp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      await db.execute({
-        sql: `INSERT INTO stock_movements (
-          id, item_id, batch_id, qty_base_signed, movement_type, ref_doc_type, ref_doc_id, created_at
-        ) VALUES (?, ?, ?, ?, 'opening', 'IMPORT', ?, ?)`,
-        args: [smId, itemId, batchId, r.qtyBase, params.filename, nowIso],
-      });
-      createdIds.movements.push(smId);
-    }
-  }
-
-  const jobId = `imp_${Date.now()}`;
-  await db.execute({
-    sql: `INSERT INTO import_jobs (
-      id, type, filename, mapping_json, total_rows, ok_rows, failed_rows, status, created_ids_json, created_at
-    ) VALUES (?, ?, ?, '{}', ?, ?, 0, 'committed', ?, ?)`,
-    args: [jobId, params.type, params.filename, params.rows.length, params.rows.length, JSON.stringify(createdIds), nowIso],
+    return { jobId, okCount: params.rows.length };
   });
-
-  return { jobId, okCount: params.rows.length };
 }
 
 export async function undoImportJob(jobId: string) {
-  const db = await ensureDbReady();
-  const jobRes = await db.execute({ sql: `SELECT * FROM import_jobs WHERE id = ?`, args: [jobId] });
-  const job = jobRes.rows[0];
-  if (!job) throw new Error('Import job not found.');
-  if (job.status === 'reverted') throw new Error('Job has already been reverted.');
+  return writeTransaction(async (db) => {
+    const jobRes = await db.execute({ sql: `SELECT * FROM import_jobs WHERE id = ?`, args: [jobId] });
+    const job = jobRes.rows[0];
+    if (!job) throw new Error('Import job not found.');
+    if (job.status === 'reverted') throw new Error('Job has already been reverted.');
 
-  const createdIds = JSON.parse(String(job.created_ids_json || '{}'));
-  const batchIds: string[] = createdIds.batches || [];
+    const createdIds = JSON.parse(String(job.created_ids_json || '{}'));
+    const batchIds: string[] = createdIds.batches || [];
 
-  // Check if any batch was already dispensed on a sales invoice
-  if (batchIds.length > 0) {
-    const placeholders = batchIds.map(() => '?').join(',');
-    const saleCheck = await db.execute({
-      sql: `SELECT id FROM sales_items WHERE batch_id IN (${placeholders}) LIMIT 1`,
-      args: batchIds,
-    });
-    if (saleCheck.rows.length > 0) {
-      throw new Error('Cannot undo import: one or more imported batches have already been sold on customer invoices.');
+    // Check if any batch was already dispensed on a sales invoice
+    if (batchIds.length > 0) {
+      const placeholders = batchIds.map(() => '?').join(',');
+      const saleCheck = await db.execute({
+        sql: `SELECT id FROM sales_items WHERE batch_id IN (${placeholders}) LIMIT 1`,
+        args: batchIds,
+      });
+      if (saleCheck.rows.length > 0) {
+        throw new Error('Cannot undo import: one or more imported batches have already been sold on customer invoices.');
+      }
     }
-  }
 
-  for (const smId of createdIds.movements || []) {
-    await db.execute({ sql: `DELETE FROM stock_movements WHERE id = ?`, args: [smId] });
-  }
-  for (const bId of createdIds.batches || []) {
-    await db.execute({ sql: `DELETE FROM batches WHERE id = ?`, args: [bId] });
-  }
-  for (const iId of createdIds.items || []) {
-    await db.execute({ sql: `DELETE FROM item_units WHERE item_id = ?`, args: [iId] });
-    await db.execute({ sql: `DELETE FROM items WHERE id = ?`, args: [iId] });
-  }
+    for (const smId of createdIds.movements || []) {
+      await db.execute({ sql: `DELETE FROM stock_movements WHERE id = ?`, args: [smId] });
+    }
+    for (const bId of createdIds.batches || []) {
+      await db.execute({ sql: `DELETE FROM batches WHERE id = ?`, args: [bId] });
+    }
+    for (const iId of createdIds.items || []) {
+      await db.execute({ sql: `DELETE FROM item_units WHERE item_id = ?`, args: [iId] });
+      await db.execute({ sql: `DELETE FROM items WHERE id = ?`, args: [iId] });
+    }
 
-  await db.execute({ sql: `UPDATE import_jobs SET status = 'reverted' WHERE id = ?`, args: [jobId] });
-  return { success: true };
+    for (const partyId of createdIds.parties || []) {
+      await db.execute({ sql: 'DELETE FROM parties WHERE id = ?', args: [partyId] });
+    }
+
+    await db.execute({ sql: `UPDATE import_jobs SET status = 'reverted' WHERE id = ?`, args: [jobId] });
+    return { success: true };
+  });
 }
 
 // ----------------------------------------------------------------------------
@@ -2341,7 +2511,7 @@ export async function undoImportJob(jobId: string) {
 // ----------------------------------------------------------------------------
 export async function getAccountsData(partyId?: string) {
   const db = await ensureDbReady();
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = indiaDate();
 
   // Parties & Balances
   const partiesRes = await db.execute(`
@@ -2462,13 +2632,14 @@ export async function createExpense(params: {
   mode: string;
   notes: string;
 }) {
-  const db = await ensureDbReady();
-  const id = `exp_${Date.now()}`;
-  await db.execute({
-    sql: `INSERT INTO expenses (id, date, category, amount_paise, mode, notes) VALUES (?, ?, ?, ?, ?, ?)`,
-    args: [id, params.date, params.category, params.amountPaise, params.mode, params.notes || ''],
+  return writeTransaction(async (db) => {
+    const id = `exp_${Date.now()}`;
+    await db.execute({
+      sql: `INSERT INTO expenses (id, date, category, amount_paise, mode, notes) VALUES (?, ?, ?, ?, ?, ?)`,
+      args: [id, params.date, params.category, params.amountPaise, params.mode, params.notes || ''],
+    });
+    return { id };
   });
-  return { id };
 }
 
 // ----------------------------------------------------------------------------
@@ -2503,7 +2674,7 @@ export async function getPartyLedger(partyId: string) {
 
 export async function getCustomerKhataLedger(customerId?: string) {
   const db = await ensureDbReady();
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = indiaDate();
   const todayMs = new Date(todayIso + 'T00:00:00Z').getTime();
   const msInDay = 24 * 60 * 60 * 1000;
 
@@ -2695,112 +2866,113 @@ export async function recordCustomerPayment(payload: {
   reference?: string;
   notes?: string;
 }) {
-  const db = await ensureDbReady();
-  const amt = Math.round(Number(payload.amountPaise));
-  if (amt <= 0) {
-    throw new Error('Payment amount must be greater than zero.');
-  }
+  return writeTransaction(async (db) => {
+    const amt = Math.round(Number(payload.amountPaise));
+    if (amt <= 0) {
+      throw new Error('Payment amount must be greater than zero.');
+    }
 
-  const custRes = await db.execute({
-    sql: `SELECT id, name, phone, opening_balance_paise, opening_balance_type FROM parties WHERE id = ? AND is_active = 1`,
-    args: [payload.customerId],
-  });
-  if (custRes.rows.length === 0) {
-    throw new Error(`Customer with ID '${payload.customerId}' not found.`);
-  }
-  const cust = custRes.rows[0];
-
-  const todayIso = new Date().toISOString().slice(0, 10);
-  const fyYear = todayIso.slice(2, 4);
-  const countRes = await db.execute(`SELECT COUNT(*) as cnt FROM receipts`);
-  const seq = Number(countRes.rows[0]?.cnt || 0) + 1;
-  const receiptNo = `RCT-${fyYear}${String(seq).padStart(4, '0')}`;
-  const receiptId = `rct_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-
-  // Apply payment against open credit invoices FIFO
-  let remainingToApply = amt;
-  const appliedInvoiceIds: string[] = [];
-  const openInvoicesRes = await db.execute({
-    sql: `SELECT id, total_paise, paid_paise FROM sales_invoices
-          WHERE customer_id = ? AND status = 'posted' AND total_paise > paid_paise
-          ORDER BY invoice_date ASC, id ASC`,
-    args: [payload.customerId],
-  });
-  for (const inv of openInvoicesRes.rows) {
-    if (remainingToApply <= 0) break;
-    const due = Number(inv.total_paise) - Number(inv.paid_paise);
-    const apply = Math.min(due, remainingToApply);
-    await db.execute({
-      sql: `UPDATE sales_invoices SET paid_paise = paid_paise + ? WHERE id = ?`,
-      args: [apply, inv.id],
+    const custRes = await db.execute({
+      sql: `SELECT id, name, phone, opening_balance_paise, opening_balance_type FROM parties WHERE id = ? AND is_active = 1`,
+      args: [payload.customerId],
     });
-    remainingToApply -= apply;
-    appliedInvoiceIds.push(String(inv.id));
-  }
+    if (custRes.rows.length === 0) {
+      throw new Error(`Customer with ID '${payload.customerId}' not found.`);
+    }
+    const cust = custRes.rows[0];
 
-  // Insert into receipts
-  await db.execute({
-    sql: `INSERT INTO receipts (
-      id, party_id, date, amount_paise, mode, reference, against_invoice_ids_json, notes
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    args: [
+    const todayIso = indiaDate();
+    const fyYear = todayIso.slice(2, 4);
+    const countRes = await db.execute(`SELECT COUNT(*) as cnt FROM receipts`);
+    const seq = Number(countRes.rows[0]?.cnt || 0) + 1;
+    const receiptNo = `RCT-${fyYear}${String(seq).padStart(4, '0')}`;
+    const receiptId = `rct_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+    // Apply payment against open credit invoices FIFO
+    let remainingToApply = amt;
+    const appliedInvoiceIds: string[] = [];
+    const openInvoicesRes = await db.execute({
+      sql: `SELECT id, total_paise, paid_paise FROM sales_invoices
+            WHERE customer_id = ? AND status = 'posted' AND total_paise > paid_paise
+            ORDER BY invoice_date ASC, id ASC`,
+      args: [payload.customerId],
+    });
+    for (const inv of openInvoicesRes.rows) {
+      if (remainingToApply <= 0) break;
+      const due = Number(inv.total_paise) - Number(inv.paid_paise);
+      const apply = Math.min(due, remainingToApply);
+      await db.execute({
+        sql: `UPDATE sales_invoices SET paid_paise = paid_paise + ? WHERE id = ?`,
+        args: [apply, inv.id],
+      });
+      remainingToApply -= apply;
+      appliedInvoiceIds.push(String(inv.id));
+    }
+
+    // Insert into receipts
+    await db.execute({
+      sql: `INSERT INTO receipts (
+        id, party_id, date, amount_paise, mode, reference, against_invoice_ids_json, notes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [
+        receiptId,
+        payload.customerId,
+        todayIso,
+        amt,
+        payload.mode,
+        payload.reference || receiptNo,
+        JSON.stringify(appliedInvoiceIds),
+        payload.notes || '',
+      ],
+    });
+
+    // Insert into ledger_entries (credit customer balance)
+    const modeLabel = payload.mode.toUpperCase();
+    const narration = `Payment received via ${modeLabel}${payload.reference ? ` (Ref: ${payload.reference})` : ''}${payload.notes ? ` - ${payload.notes}` : ''}`;
+    await db.execute({
+      sql: `INSERT INTO ledger_entries (
+        id, party_id, date, doc_type, doc_id, debit_paise, credit_paise, narration
+      ) VALUES (?, ?, ?, 'RECEIPT', ?, 0, ?, ?)`,
+      args: [
+        `le_rct_${Date.now()}`,
+        payload.customerId,
+        todayIso,
+        receiptNo,
+        amt,
+        narration,
+      ],
+    });
+
+    // Compute updated balance
+    const opBal = cust.opening_balance_type === 'cr'
+      ? -Number(cust.opening_balance_paise || 0)
+      : Number(cust.opening_balance_paise || 0);
+    const ledgerRes = await db.execute({
+      sql: `SELECT COALESCE(SUM(debit_paise), 0) as debits, COALESCE(SUM(credit_paise), 0) as credits FROM ledger_entries WHERE party_id = ?`,
+      args: [payload.customerId],
+    });
+    const debits = Number(ledgerRes.rows[0]?.debits || 0);
+    const credits = Number(ledgerRes.rows[0]?.credits || 0);
+    const netBalance = opBal + debits - credits;
+
+    return {
       receiptId,
-      payload.customerId,
-      todayIso,
-      amt,
-      payload.mode,
-      payload.reference || receiptNo,
-      JSON.stringify(appliedInvoiceIds),
-      payload.notes || '',
-    ],
-  });
-
-  // Insert into ledger_entries (credit customer balance)
-  const modeLabel = payload.mode.toUpperCase();
-  const narration = `Payment received via ${modeLabel}${payload.reference ? ` (Ref: ${payload.reference})` : ''}${payload.notes ? ` - ${payload.notes}` : ''}`;
-  await db.execute({
-    sql: `INSERT INTO ledger_entries (
-      id, party_id, date, doc_type, doc_id, debit_paise, credit_paise, narration
-    ) VALUES (?, ?, ?, 'RECEIPT', ?, 0, ?, ?)`,
-    args: [
-      `le_rct_${Date.now()}`,
-      payload.customerId,
-      todayIso,
       receiptNo,
-      amt,
-      narration,
-    ],
+      customerName: String(cust.name),
+      customerPhone: String(cust.phone || ''),
+      amountPaise: amt,
+      mode: payload.mode,
+      date: todayIso,
+      updatedBalancePaise: netBalance,
+      nature: netBalance >= 0 ? 'dr' : 'cr',
+      appliedInvoicesCount: appliedInvoiceIds.length,
+    };
   });
-
-  // Compute updated balance
-  const opBal = cust.opening_balance_type === 'cr'
-    ? -Number(cust.opening_balance_paise || 0)
-    : Number(cust.opening_balance_paise || 0);
-  const ledgerRes = await db.execute({
-    sql: `SELECT COALESCE(SUM(debit_paise), 0) as debits, COALESCE(SUM(credit_paise), 0) as credits FROM ledger_entries WHERE party_id = ?`,
-    args: [payload.customerId],
-  });
-  const debits = Number(ledgerRes.rows[0]?.debits || 0);
-  const credits = Number(ledgerRes.rows[0]?.credits || 0);
-  const netBalance = opBal + debits - credits;
-
-  return {
-    receiptId,
-    receiptNo,
-    customerName: String(cust.name),
-    customerPhone: String(cust.phone || ''),
-    amountPaise: amt,
-    mode: payload.mode,
-    date: todayIso,
-    updatedBalancePaise: netBalance,
-    nature: netBalance >= 0 ? 'dr' : 'cr',
-    appliedInvoicesCount: appliedInvoiceIds.length,
-  };
 }
 
-export async function getDayClosingSummary(dateIso?: string) {
-  const db = await ensureDbReady();
-  const closingDate = dateIso || new Date().toISOString().slice(0, 10);
+export async function getDayClosingSummary(dateIso?: string, dbClient?: Transaction) {
+  const db = dbClient || await ensureDbReady();
+  const closingDate = dateIso || indiaDate();
 
   // Sales totals by mode on closingDate
   const cashSalesRes = await db.execute({
@@ -2912,72 +3084,73 @@ export async function saveDayClosing(payload: {
   notes?: string;
   closedBy?: string;
 }) {
-  const db = await ensureDbReady();
-  const summary = await getDayClosingSummary(payload.closingDate);
-  const cashPhysical = Math.round(Number(payload.cashPhysicalPaise));
-  const discrepancy = cashPhysical - summary.expectedCashPaise;
-  const nowIso = new Date().toISOString();
-  const closingTime = nowIso.slice(11, 19);
-  const id = `close_${payload.closingDate.replace(/-/g, '')}`;
-  let userId: string | null = payload.closedBy || 'user_admin';
-  const userCheck = await db.execute({
-    sql: `SELECT id FROM users WHERE id = ?`,
-    args: [userId],
-  });
-  if (userCheck.rows.length === 0) {
-    const adminCheck = await db.execute({ sql: `SELECT id FROM users WHERE id = 'user_admin'`, args: [] });
-    userId = adminCheck.rows.length > 0 ? 'user_admin' : null;
-  }
+  return writeTransaction(async (db) => {
+    const summary = await getDayClosingSummary(payload.closingDate, db);
+    const cashPhysical = Math.round(Number(payload.cashPhysicalPaise));
+    const discrepancy = cashPhysical - summary.expectedCashPaise;
+    const nowIso = new Date().toISOString();
+    const closingTime = nowIso.slice(11, 19);
+    const id = `close_${payload.closingDate.replace(/-/g, '')}`;
+    let userId: string | null = payload.closedBy || 'user_admin';
+    const userCheck = await db.execute({
+      sql: `SELECT id FROM users WHERE id = ?`,
+      args: [userId],
+    });
+    if (userCheck.rows.length === 0) {
+      const adminCheck = await db.execute({ sql: `SELECT id FROM users WHERE id = 'user_admin'`, args: [] });
+      userId = adminCheck.rows.length > 0 ? 'user_admin' : null;
+    }
 
-  await db.execute({
-    sql: `INSERT INTO cash_closings (
-      id, closing_date, closing_time, cash_system_paise, cash_physical_paise,
-      cash_discrepancy_paise, upi_system_paise, card_system_paise, credit_system_paise,
-      total_sales_paise, notes, closed_by, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(closing_date) DO UPDATE SET
-      closing_time = excluded.closing_time,
-      cash_system_paise = excluded.cash_system_paise,
-      cash_physical_paise = excluded.cash_physical_paise,
-      cash_discrepancy_paise = excluded.cash_discrepancy_paise,
-      upi_system_paise = excluded.upi_system_paise,
-      card_system_paise = excluded.card_system_paise,
-      credit_system_paise = excluded.credit_system_paise,
-      total_sales_paise = excluded.total_sales_paise,
-      notes = excluded.notes,
-      closed_by = excluded.closed_by,
-      created_at = excluded.created_at`,
-    args: [
+    await db.execute({
+      sql: `INSERT INTO cash_closings (
+        id, closing_date, closing_time, cash_system_paise, cash_physical_paise,
+        cash_discrepancy_paise, upi_system_paise, card_system_paise, credit_system_paise,
+        total_sales_paise, notes, closed_by, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(closing_date) DO UPDATE SET
+        closing_time = excluded.closing_time,
+        cash_system_paise = excluded.cash_system_paise,
+        cash_physical_paise = excluded.cash_physical_paise,
+        cash_discrepancy_paise = excluded.cash_discrepancy_paise,
+        upi_system_paise = excluded.upi_system_paise,
+        card_system_paise = excluded.card_system_paise,
+        credit_system_paise = excluded.credit_system_paise,
+        total_sales_paise = excluded.total_sales_paise,
+        notes = excluded.notes,
+        closed_by = excluded.closed_by,
+        created_at = excluded.created_at`,
+      args: [
+        id,
+        payload.closingDate,
+        closingTime,
+        summary.expectedCashPaise,
+        cashPhysical,
+        discrepancy,
+        summary.sales.upiSalesPaise,
+        summary.sales.cardSalesPaise,
+        summary.sales.creditSalesPaise,
+        summary.sales.totalSalesPaise,
+        payload.notes || '',
+        userId,
+        nowIso,
+      ],
+    });
+
+    return {
       id,
-      payload.closingDate,
+      closingDate: payload.closingDate,
       closingTime,
-      summary.expectedCashPaise,
-      cashPhysical,
-      discrepancy,
-      summary.sales.upiSalesPaise,
-      summary.sales.cardSalesPaise,
-      summary.sales.creditSalesPaise,
-      summary.sales.totalSalesPaise,
-      payload.notes || '',
-      userId,
-      nowIso,
-    ],
+      cashSystemPaise: summary.expectedCashPaise,
+      cashPhysicalPaise: cashPhysical,
+      cashDiscrepancyPaise: discrepancy,
+      upiSystemPaise: summary.sales.upiSalesPaise,
+      cardSystemPaise: summary.sales.cardSalesPaise,
+      creditSystemPaise: summary.sales.creditSalesPaise,
+      totalSalesPaise: summary.sales.totalSalesPaise,
+      notes: payload.notes || '',
+      closedBy: userId,
+    };
   });
-
-  return {
-    id,
-    closingDate: payload.closingDate,
-    closingTime,
-    cashSystemPaise: summary.expectedCashPaise,
-    cashPhysicalPaise: cashPhysical,
-    cashDiscrepancyPaise: discrepancy,
-    upiSystemPaise: summary.sales.upiSalesPaise,
-    cardSystemPaise: summary.sales.cardSalesPaise,
-    creditSystemPaise: summary.sales.creditSalesPaise,
-    totalSalesPaise: summary.sales.totalSalesPaise,
-    notes: payload.notes || '',
-    closedBy: userId,
-  };
 }
 
 export async function processPurchaseReturn(payload: {
@@ -2991,180 +3164,187 @@ export async function processPurchaseReturn(payload: {
     ratePaise: number;
   }>;
 }) {
-  const db = await ensureDbReady();
-  if (!payload.items || payload.items.length === 0) {
-    throw new Error('At least one item line is required for purchase return.');
-  }
-
-  // Verify supplier exists
-  const suppRes = await db.execute({
-    sql: `SELECT id, name, gstin, state_code, phone FROM parties WHERE id = ?`,
-    args: [payload.supplierId],
-  });
-  if (suppRes.rows.length === 0) {
-    throw new Error(`Supplier with ID '${payload.supplierId}' not found.`);
-  }
-  const supplier = suppRes.rows[0];
-
-  const todayIso = new Date().toISOString().slice(0, 10);
-  const nowIso = new Date().toISOString();
-  const currentYear = new Date().getFullYear();
-
-  // Generate return number
-  const countRes = await db.execute(`SELECT COUNT(*) as cnt FROM purchase_returns`);
-  const seq = Number(countRes.rows[0]?.cnt || 0) + 1;
-  const returnNo = `PRN-${currentYear}-${String(seq).padStart(4, '0')}`;
-  const returnId = `pr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-
-  // Find original purchase invoice if reference provided
-  let originalPurchaseId: string | null = null;
-  if (payload.originalInvoiceNo) {
-    const invRes = await db.execute({
-      sql: `SELECT id FROM purchase_invoices WHERE id = ? OR supplier_invoice_no = ? OR entry_no = ? LIMIT 1`,
-      args: [payload.originalInvoiceNo, payload.originalInvoiceNo, payload.originalInvoiceNo],
-    });
-    if (invRes.rows.length > 0) {
-      originalPurchaseId = String(invRes.rows[0].id);
-    }
-  }
-
-  // Calculate tax and totals per line
-  let subtotalPaise = 0;
-  let taxPaise = 0;
-  const processedLines: any[] = [];
-
-  for (let idx = 0; idx < payload.items.length; idx++) {
-    const line = payload.items[idx];
-    const qty = Math.round(Number(line.qtyBase));
-    const rate = Math.round(Number(line.ratePaise));
-    if (qty <= 0) {
-      throw new Error(`Quantity must be > 0 for item index ${idx}`);
+  return writeTransaction(async (db) => {
+    if (!payload.items || payload.items.length === 0) {
+      throw new Error('At least one item line is required for purchase return.');
     }
 
-    // Fetch item for GST rate and name
-    const itemRes = await db.execute({
-      sql: `SELECT name, gst_rate_bp FROM items WHERE id = ?`,
-      args: [line.itemId],
+    // Verify supplier exists
+    const suppRes = await db.execute({
+      sql: `SELECT id, name, gstin, state_code, phone FROM parties WHERE id = ? AND is_active = 1 AND type IN ('supplier', 'both')`,
+      args: [payload.supplierId],
     });
-    const itemName = String(itemRes.rows[0]?.name || 'Unknown Item');
-    const gstRateBp = Number(itemRes.rows[0]?.gst_rate_bp || 1200);
+    if (suppRes.rows.length === 0) {
+      throw new Error(`Supplier with ID '${payload.supplierId}' not found.`);
+    }
+    const supplier = suppRes.rows[0];
 
-    // Fetch batch for batch_no and expiry
-    const batchRes = await db.execute({
-      sql: `SELECT batch_no, expiry_date FROM batches WHERE id = ?`,
-      args: [line.batchId],
-    });
-    const batchNo = String(batchRes.rows[0]?.batch_no || 'NA');
-    const expiryDate = String(batchRes.rows[0]?.expiry_date || '');
+    const todayIso = indiaDate();
+    const nowIso = new Date().toISOString();
+    const currentYear = new Date().getFullYear();
 
-    const lineTaxablePaise = qty * rate;
-    const lineTaxPaise = Math.round((lineTaxablePaise * gstRateBp) / 10000);
-    const lineTotalPaise = lineTaxablePaise + lineTaxPaise;
+    // Generate return number
+    const countRes = await db.execute(`SELECT COUNT(*) as cnt FROM purchase_returns`);
+    const seq = Number(countRes.rows[0]?.cnt || 0) + 1;
+    const returnNo = `PRN-${currentYear}-${String(seq).padStart(4, '0')}`;
+    const returnId = `pr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 
-    subtotalPaise += lineTaxablePaise;
-    taxPaise += lineTaxPaise;
+    // Find original purchase invoice if reference provided
+    let originalPurchaseId: string | null = null;
+    if (payload.originalInvoiceNo) {
+      const invRes = await db.execute({
+        sql: `SELECT id FROM purchase_invoices WHERE supplier_id = ? AND (id = ? OR supplier_invoice_no = ? OR entry_no = ?) LIMIT 1`,
+        args: [payload.supplierId, payload.originalInvoiceNo, payload.originalInvoiceNo, payload.originalInvoiceNo],
+      });
+      if (invRes.rows.length > 0) {
+        originalPurchaseId = String(invRes.rows[0].id);
+      }
+    }
 
-    processedLines.push({
-      itemId: line.itemId,
-      itemName,
-      batchId: line.batchId,
-      batchNo,
-      expiryDate,
-      qtyBase: qty,
-      ratePaise: rate,
-      gstRateBp,
-      taxablePaise: lineTaxablePaise,
-      taxPaise: lineTaxPaise,
-      lineTotalPaise,
-    });
-  }
+    // Calculate tax and totals per line
+    let subtotalPaise = 0;
+    let taxPaise = 0;
+    const processedLines: any[] = [];
+    const requestedByBatch = new Map<string, number>();
 
-  const totalPaise = subtotalPaise + taxPaise;
+    for (let idx = 0; idx < payload.items.length; idx++) {
+      const line = payload.items[idx];
+      const qty = Number(line.qtyBase);
+      const rate = Number(line.ratePaise);
+      if (!Number.isSafeInteger(qty) || qty <= 0 || !Number.isSafeInteger(rate) || rate < 0) {
+        throw new Error(`Enter a whole positive quantity and a valid rate for line ${idx + 1}.`);
+      }
 
-  // 1. Insert into purchase_returns
-  await db.execute({
-    sql: `INSERT INTO purchase_returns (
-      id, return_no, return_date, supplier_id, original_purchase_id, reason,
-      subtotal_paise, tax_paise, total_paise, created_by, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'user_pharmacist', ?)`,
-    args: [
-      returnId,
-      returnNo,
-      todayIso,
-      payload.supplierId,
-      originalPurchaseId,
-      payload.reason || 'Distributor Expiry Return',
-      subtotalPaise,
-      taxPaise,
-      totalPaise,
-      nowIso,
-    ],
-  });
+      // Fetch item for GST rate and name
+      const itemRes = await db.execute({
+        sql: `SELECT name, gst_rate_bp FROM items WHERE id = ?`,
+        args: [line.itemId],
+      });
+      const itemName = String(itemRes.rows[0]?.name || 'Unknown Item');
+      const gstRateBp = Number(itemRes.rows[0]?.gst_rate_bp ?? 1200);
 
-  // 2. Insert items and stock movements
-  for (let idx = 0; idx < processedLines.length; idx++) {
-    const l = processedLines[idx];
-    const priId = `pri_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`;
+      // Fetch batch for batch_no and expiry
+      const batchRes = await db.execute({
+        sql: `SELECT batch_no, expiry_date, current_qty_base FROM v_batch_stock WHERE batch_id = ? AND item_id = ?`,
+        args: [line.batchId, line.itemId],
+      });
+      const batch = batchRes.rows[0];
+      if (!batch) throw new Error('The selected batch does not belong to this item.');
+      const requested = (requestedByBatch.get(line.batchId) ?? 0) + qty;
+      if (requested > Number(batch.current_qty_base)) throw new Error(`Insufficient stock in batch ${batch.batch_no}.`);
+      requestedByBatch.set(line.batchId, requested);
+      const batchNo = String(batchRes.rows[0]?.batch_no || 'NA');
+      const expiryDate = String(batchRes.rows[0]?.expiry_date || '');
 
+      const lineTaxablePaise = qty * rate;
+      const lineTaxPaise = Math.round((lineTaxablePaise * gstRateBp) / 10000);
+      const lineTotalPaise = lineTaxablePaise + lineTaxPaise;
+
+      subtotalPaise += lineTaxablePaise;
+      taxPaise += lineTaxPaise;
+
+      processedLines.push({
+        itemId: line.itemId,
+        itemName,
+        batchId: line.batchId,
+        batchNo,
+        expiryDate,
+        qtyBase: qty,
+        ratePaise: rate,
+        gstRateBp,
+        taxablePaise: lineTaxablePaise,
+        taxPaise: lineTaxPaise,
+        lineTotalPaise,
+      });
+    }
+
+    const totalPaise = subtotalPaise + taxPaise;
+
+    // 1. Insert into purchase_returns
     await db.execute({
-      sql: `INSERT INTO purchase_return_items (
-        id, return_id, item_id, batch_id, qty_base, rate_paise, tax_paise, line_total_paise
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      sql: `INSERT INTO purchase_returns (
+        id, return_no, return_date, supplier_id, original_purchase_id, reason,
+        subtotal_paise, tax_paise, total_paise, created_by, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
       args: [
-        priId,
         returnId,
-        l.itemId,
-        l.batchId,
-        l.qtyBase,
-        l.ratePaise,
-        l.taxPaise,
-        l.lineTotalPaise,
-      ],
-    });
-
-    // Deduct inventory: negative signed qty
-    await db.execute({
-      sql: `INSERT INTO stock_movements (
-        id, item_id, batch_id, qty_base_signed, movement_type, ref_doc_type, ref_doc_id, created_at
-      ) VALUES (?, ?, ?, ?, 'purchase_return', 'PURCHASE_RETURN', ?, ?)`,
-      args: [
-        `sm_pr_${Date.now()}_${idx}`,
-        l.itemId,
-        l.batchId,
-        -l.qtyBase,
-        returnId,
+        returnNo,
+        todayIso,
+        payload.supplierId,
+        originalPurchaseId,
+        payload.reason || 'Distributor Expiry Return',
+        subtotalPaise,
+        taxPaise,
+        totalPaise,
         nowIso,
       ],
     });
-  }
 
-  // 3. Ledger entry: debit supplier balance
-  const narration = `Distributor Debit Note #${returnNo} - Return: ${payload.reason || 'Expiry / Damage Return'}`;
-  await db.execute({
-    sql: `INSERT INTO ledger_entries (
-      id, party_id, date, doc_type, doc_id, debit_paise, credit_paise, narration
-    ) VALUES (?, ?, ?, 'PURCHASE_RETURN', ?, ?, 0, ?)`,
-    args: [
-      `le_pr_${Date.now()}`,
-      payload.supplierId,
-      todayIso,
+    // 2. Insert items and stock movements
+    for (let idx = 0; idx < processedLines.length; idx++) {
+      const l = processedLines[idx];
+      const priId = `pri_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`;
+
+      await db.execute({
+        sql: `INSERT INTO purchase_return_items (
+          id, return_id, item_id, batch_id, qty_base, rate_paise, tax_paise, line_total_paise
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        args: [
+          priId,
+          returnId,
+          l.itemId,
+          l.batchId,
+          l.qtyBase,
+          l.ratePaise,
+          l.taxPaise,
+          l.lineTotalPaise,
+        ],
+      });
+
+      // Deduct inventory: negative signed qty
+      await db.execute({
+        sql: `INSERT INTO stock_movements (
+          id, item_id, batch_id, qty_base_signed, movement_type, ref_doc_type, ref_doc_id, created_at
+        ) VALUES (?, ?, ?, ?, 'purchase_return', 'PURCHASE_RETURN', ?, ?)`,
+        args: [
+          `sm_pr_${Date.now()}_${idx}`,
+          l.itemId,
+          l.batchId,
+          -l.qtyBase,
+          returnId,
+          nowIso,
+        ],
+      });
+    }
+
+    // 3. Ledger entry: debit supplier balance
+    const narration = `Distributor Debit Note #${returnNo} - Return: ${payload.reason || 'Expiry / Damage Return'}`;
+    await db.execute({
+      sql: `INSERT INTO ledger_entries (
+        id, party_id, date, doc_type, doc_id, debit_paise, credit_paise, narration
+      ) VALUES (?, ?, ?, 'PURCHASE_RETURN', ?, ?, 0, ?)`,
+      args: [
+        `le_pr_${Date.now()}`,
+        payload.supplierId,
+        todayIso,
+        returnNo,
+        totalPaise,
+        narration,
+      ],
+    });
+
+    return {
+      returnId,
       returnNo,
+      returnDate: todayIso,
+      supplierId: payload.supplierId,
+      supplierName: String(supplier.name),
+      subtotalPaise,
+      taxPaise,
       totalPaise,
-      narration,
-    ],
+      lines: processedLines,
+    };
   });
-
-  return {
-    returnId,
-    returnNo,
-    returnDate: todayIso,
-    supplierId: payload.supplierId,
-    supplierName: String(supplier.name),
-    subtotalPaise,
-    taxPaise,
-    totalPaise,
-    lines: processedLines,
-  };
 }
 
 export async function getPurchaseReturnsList(supplierId?: string) {
@@ -3261,45 +3441,25 @@ export async function getPurchaseReturnsList(supplierId?: string) {
 // ----------------------------------------------------------------------------
 // 10. SHOP PROFILE & SETTINGS SERVICE
 // ----------------------------------------------------------------------------
+export async function isStoreConfigured(): Promise<boolean> {
+  const { profile } = await getShopProfile();
+  return hasStoreIdentity({
+    name: String(profile.name ?? ''),
+    address: String(profile.address ?? ''),
+    state_code: String(profile.state_code ?? ''),
+  });
+}
+
 export async function getShopProfile() {
   const db = await ensureDbReady();
-  let shopRes = await db.execute(`SELECT * FROM shop_profile WHERE id = 1`);
-  if (!shopRes.rows[0]) {
-    await db.execute({
-      sql: `INSERT OR IGNORE INTO shop_profile (
-        id, name, address, phone, email, gstin,
-        drug_license_no_1, drug_license_no_2, pharmacist_name,
-        pharmacist_reg_no, state_code
-      ) VALUES (1, 'Apex Life Chemist & Druggist', 'Shop 4, Ground Floor, Commercial Complex, MG Road, Bengaluru 560001', '+91 98450 11223', 'contact@apexlifechemist.in', '29AABCU9603R1ZM', 'KA-B2-192842', 'KA-B3-192843', 'Vikas Sharma', 'KSPC-49201-A', '29')`,
-      args: [],
-    });
-    shopRes = await db.execute(`SELECT * FROM shop_profile WHERE id = 1`);
-  }
-
-  let userRes = await db.execute(`SELECT id, name, username FROM users WHERE role_id = 'role_owner' OR id = 'user_admin' LIMIT 1`);
-  if (!userRes.rows[0]) {
-    await db.execute({
-      sql: `INSERT OR IGNORE INTO users (id, name, username, pin_or_password_hash, role_id, active, created_at) VALUES ('user_admin', 'Admin Pharmacist', 'admin', 'admin123', 'role_owner', 1, ?)`,
-      args: [new Date().toISOString()],
-    });
-    userRes = await db.execute(`SELECT id, name, username FROM users WHERE role_id = 'role_owner' OR id = 'user_admin' LIMIT 1`);
-  }
-
+  const [shopRes, userRes] = await Promise.all([
+    db.execute('SELECT * FROM shop_profile WHERE id = 1'),
+    db.execute("SELECT id, name, username FROM users WHERE role_id = 'role_owner' OR id = 'user_admin' LIMIT 1"),
+  ]);
   return {
-    profile: shopRes.rows[0] || {
-      id: 1,
-      name: 'Apex Life Chemist & Druggist',
-      address: 'Shop 4, Ground Floor, Commercial Complex, MG Road, Bengaluru 560001',
-      phone: '+91 98450 11223',
-      email: 'contact@apexlifechemist.in',
-      gstin: '29AABCU9603R1ZM',
-      drug_license_no_1: 'KA-B2-192842',
-      drug_license_no_2: 'KA-B3-192843',
-      pharmacist_name: 'Vikas Sharma',
-      pharmacist_reg_no: 'KSPC-49201-A',
-      state_code: '29',
-    },
-    user: userRes.rows[0] || { id: 'user_admin', name: 'Admin Pharmacist', username: 'admin' },
+    profile: shopRes.rows[0] || { id: 1, name: '', address: '', phone: '', email: '', gstin: '',
+      drug_license_no_1: '', drug_license_no_2: '', pharmacist_name: '', pharmacist_reg_no: '', state_code: '' },
+    user: userRes.rows[0] || { id: 'user_admin', name: '', username: '' },
   };
 }
 
@@ -3320,7 +3480,7 @@ export async function updateShopProfile(payload: {
   const current = await getShopProfile();
   const cur = current.profile as any;
 
-  const name = payload.name !== undefined ? payload.name.trim() : String(cur.name || 'Pharmacy');
+  const name = payload.name !== undefined ? payload.name.trim() : String(cur.name || '');
   const address = payload.address !== undefined ? payload.address.trim() : String(cur.address || '');
   const phone = payload.phone !== undefined ? payload.phone.trim() : String(cur.phone || '');
   const email = payload.email !== undefined ? payload.email.trim() : String(cur.email || '');
@@ -3329,7 +3489,10 @@ export async function updateShopProfile(payload: {
   const dl2 = payload.drugLicenseNo2 !== undefined ? payload.drugLicenseNo2.trim().toUpperCase() : String(cur.drug_license_no_2 || '');
   const pName = payload.pharmacistName !== undefined ? payload.pharmacistName.trim() : String(cur.pharmacist_name || '');
   const pReg = payload.pharmacistRegNo !== undefined ? payload.pharmacistRegNo.trim().toUpperCase() : String(cur.pharmacist_reg_no || '');
-  const stateCode = payload.stateCode !== undefined ? payload.stateCode.trim() : String(cur.state_code || '29');
+  const stateCode = payload.stateCode?.trim() || (payload.stateCode === undefined ? String(cur.state_code || '') : '') || gstin.slice(0, 2);
+  if (!name || !address || !/^\d{2}$/.test(stateCode)) throw new Error('Enter the pharmacy name, address, and two-digit state code.');
+  if (payload.gstin !== undefined && gstin && !validateGSTIN(gstin).valid) throw new Error('Enter a valid GSTIN or leave it blank if unregistered.');
+  if (gstin && gstin.slice(0, 2) !== stateCode) throw new Error('The pharmacy state code must match its GSTIN.');
 
   await db.execute({
     sql: `INSERT INTO shop_profile (
@@ -3355,7 +3518,7 @@ export async function updateShopProfile(payload: {
     const nowIso = new Date().toISOString();
     await db.execute({
       sql: `INSERT INTO users (id, name, username, pin_or_password_hash, role_id, active, created_at)
-            VALUES ('user_admin', ?, 'admin', 'admin123', 'role_owner', 1, ?)
+            VALUES ('user_admin', ?, 'admin', 'disabled', 'role_owner', 1, ?)
             ON CONFLICT(id) DO UPDATE SET name = excluded.name`,
       args: [payload.adminName.trim(), nowIso],
     });
@@ -3367,6 +3530,40 @@ export async function updateShopProfile(payload: {
 // ----------------------------------------------------------------------------
 // 11. CUSTOMER & DOCTOR MASTER CREATION
 // ----------------------------------------------------------------------------
+export async function createSupplier(payload: {
+  name?: string;
+  gstin?: string;
+  stateCode?: string;
+  phone?: string;
+  address?: string;
+  drugLicense?: string;
+}) {
+  const name = payload.name?.trim();
+  const gstin = (payload.gstin ?? '').trim().toUpperCase();
+  const state = payload.stateCode?.trim() || gstin.slice(0, 2);
+  const phone = (payload.phone ?? '').trim();
+  if (!name || name.length > 150) throw new Error('Enter a supplier name of up to 150 characters.');
+  if (gstin && !validateGSTIN(gstin).valid) throw new Error('Enter a valid GSTIN.');
+  if (!/^\d{2}$/.test(state)) throw new Error('Enter the supplier’s two-digit state code.');
+  if (gstin && state !== gstin.slice(0, 2)) throw new Error('The state code must match the GSTIN.');
+
+  return writeTransaction(async (db) => {
+    const existing = await db.execute({
+      sql: `SELECT id FROM parties WHERE type IN ('supplier', 'both') AND is_active = 1
+            AND LOWER(name) = LOWER(?) AND gstin = ? AND state_code = ?`,
+      args: [name, gstin, state],
+    });
+    if (existing.rows.length) throw new Error('This supplier is already in your store.');
+    const id = `supplier_${randomUUID()}`;
+    await db.execute({
+      sql: `INSERT INTO parties (id, type, name, phone, address, state_code, gstin, drug_license_no)
+            VALUES (?, 'supplier', ?, ?, ?, ?, ?, ?)`,
+      args: [id, name, phone, (payload.address ?? '').trim(), state, gstin, (payload.drugLicense ?? '').trim()],
+    });
+    return { id, name, gstin, state_code: state, phone };
+  });
+}
+
 export async function createCustomer(payload: {
   name: string;
   phone: string;

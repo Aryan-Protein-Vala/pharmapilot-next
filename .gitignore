@@ -35,3 +35,14 @@ pharmapilot.db*
 *.db-shm
 *.db-wal
 .env*
+
+# Deployment secrets, catalog snapshots and local check fixtures
+!.env.example
+/.verification/
+/data/
+*.sqlite
+*.sqlite-*
+*_test.db*
+/.deployment-test-*/
+
+/demo.db*

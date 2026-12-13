@@ -26,7 +26,7 @@ import {
 } from "lucide-react";
 import { useToast } from "@/components/ui/Toast";
 import { formatINR, paiseToRupeesStr, rupeesToPaise } from "@/lib/money";
-import { daysUntilExpiry, isBatchExpired } from "@/lib/dates";
+import { daysUntilExpiry, indiaDate, isBatchExpired } from "@/lib/dates";
 import { generateQrSvg, buildUpiUri } from "@/lib/qr";
 import { SalesReturnModal } from "@/components/pos/SalesReturnModal";
 import { AddCustomerModal } from "@/components/pos/AddCustomerModal";
@@ -70,6 +70,11 @@ interface HeldBill {
   id: string;
   date: string;
   patientName: string;
+  patientAddress: string;
+  customerId: string;
+  doctorId: string;
+  paymentMode: "cash" | "upi" | "card" | "credit";
+  discount: string;
   lines: CartLine[];
 }
 
@@ -79,8 +84,8 @@ export default function PosBillingPage() {
   // Catalog and reference state
   const [catalog, setCatalog] = useState<CatalogItem[]>([]);
   const [itemCache, setItemCache] = useState<Record<string, CatalogItem>>({});
-  const [searchResults, setSearchResults] = useState<CatalogItem[]>([]);
-  const [isSearching, setIsSearching] = useState(false);
+  const [searchResponse, setSearchResponse] = useState<{ term: string; items: CatalogItem[]; failed?: boolean }>();
+
   const [highlightedSearchIndex, setHighlightedSearchIndex] = useState(0);
   const [customers, setCustomers] = useState<any[]>([]);
   const [doctors, setDoctors] = useState<any[]>([]);
@@ -97,6 +102,9 @@ export default function PosBillingPage() {
 
   // Search & Cart state
   const [searchQuery, setSearchQuery] = useState("");
+  const searchTerm = searchQuery.replace(/^\d+\s*\*\s*/, "").trim();
+  const isSearching = !!searchTerm && searchResponse?.term !== searchTerm;
+  const searchResults = !searchTerm ? catalog : !isSearching ? searchResponse?.items ?? [] : [];
   const [selectedCatalogItem, setSelectedCatalogItem] = useState<CatalogItem | null>(null);
   const [cartLines, setCartLines] = useState<CartLine[]>([]);
   const [heldBills, setHeldBills] = useState<HeldBill[]>([]);
@@ -104,6 +112,7 @@ export default function PosBillingPage() {
   // Modals / Drawers
   const [showBatchModalForLineIdx, setShowBatchModalForLineIdx] = useState<number | null>(null);
   const [substituteItem, setSubstituteItem] = useState<CatalogItem | null>(null);
+  const [matchingStock, setMatchingStock] = useState<{ itemId: string; items: CatalogItem[]; failed?: boolean }>();
   const [showRecallModal, setShowRecallModal] = useState(false);
   const [showReturnModal, setShowReturnModal] = useState(false);
   const [showAddCustomerModal, setShowAddCustomerModal] = useState(false);
@@ -112,6 +121,9 @@ export default function PosBillingPage() {
   const [printModalData, setPrintModalData] = useState<any | null>(null);
   const [printFormat, setPrintFormat] = useState<"a4" | "80mm" | "58mm">("80mm");
 
+  const [checkingOut, setCheckingOut] = useState(false);
+  const checkoutLock = useRef(false);
+  const checkoutRequest = useRef<{ body: string; id: string } | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const barcodeBufferRef = useRef<string>("");
   const lastKeyTimeRef = useRef<number>(0);
@@ -130,7 +142,6 @@ export default function PosBillingPage() {
         const data = await res.json();
         const initialItems: CatalogItem[] = data.catalog || [];
         setCatalog(initialItems);
-        setSearchResults(initialItems);
         const cache: Record<string, CatalogItem> = {};
         for (const item of initialItems) {
           cache[item.id] = item;
@@ -139,9 +150,9 @@ export default function PosBillingPage() {
         setCustomers(data.customers || []);
         setDoctors(data.doctors || []);
         setShop(data.shop || {});
-        if (initialItems.length > 0 && !selectedCatalogItem) {
-          setSelectedCatalogItem(initialItems[0]);
-        }
+        setSelectedCatalogItem((current) =>
+          initialItems.find((item) => item.id === current?.id) ?? initialItems[0] ?? null
+        );
       }
     } catch (err) {
       console.error("Failed to load POS catalog", err);
@@ -154,46 +165,52 @@ export default function PosBillingPage() {
     loadCatalog();
   }, []);
 
-  // 2. High-Scale Server-Side Debounced Search (80ms + AbortController) for 3 Lakh Medicines
   useEffect(() => {
+    if (!searchTerm) return;
+
     const controller = new AbortController();
     const timer = setTimeout(async () => {
-      const cleanTerm = searchQuery.replace(/^\d+\s*\*\s*/, "").trim();
       try {
-        setIsSearching(true);
-        const res = await fetch(`/api/pos/search?q=${encodeURIComponent(cleanTerm)}&limit=25`, {
+        const response = await fetch(`/api/pos/search?q=${encodeURIComponent(searchTerm)}&limit=25`, {
           signal: controller.signal,
         });
-        if (res.ok) {
-          const data = await res.json();
-          const items: CatalogItem[] = data.results || [];
-          setSearchResults(items);
-          setItemCache((prev) => {
-            const next = { ...prev };
-            for (const itm of items) {
-              next[itm.id] = itm;
-            }
-            return next;
-          });
-          setHighlightedSearchIndex(0);
-          if (items.length > 0 && !selectedCatalogItem) {
-            setSelectedCatalogItem(items[0]);
-          }
-        }
-      } catch (err: any) {
-        if (err.name !== "AbortError") {
-          console.error("Debounced POS search failed:", err);
-        }
-      } finally {
-        setIsSearching(false);
+        if (!response.ok) throw new Error("Stock search is unavailable.");
+        const data = await response.json();
+        if (controller.signal.aborted) return;
+        const items: CatalogItem[] = data.results ?? [];
+        setSearchResponse({ term: searchTerm, items });
+        setItemCache((previous) => ({
+          ...previous,
+          ...Object.fromEntries(items.map((item) => [item.id, item])),
+        }));
+        setHighlightedSearchIndex(0);
+      } catch {
+        if (!controller.signal.aborted) setSearchResponse({ term: searchTerm, items: [], failed: true });
       }
-    }, 80);
+    }, 100);
 
     return () => {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [searchQuery]);
+  }, [searchTerm]);
+
+  useEffect(() => {
+    if (!substituteItem) return;
+    const { id, genericName } = substituteItem;
+    const controller = new AbortController();
+    const query = new URLSearchParams({ composition: genericName, limit: "100" });
+    fetch(`/api/pos/search?${query}`, { signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Matching stock could not be loaded.");
+        const data = await response.json();
+        if (!controller.signal.aborted) setMatchingStock({ itemId: id, items: data.results });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setMatchingStock({ itemId: id, items: [], failed: true });
+      });
+    return () => controller.abort();
+  }, [substituteItem]);
 
   // 3. Hardware Barcode Scanner Wedge Listener (<35ms keystroke interval)
   useEffect(() => {
@@ -204,7 +221,7 @@ export default function PosBillingPage() {
 
       if (e.key === "Enter") {
         const buffered = barcodeBufferRef.current.trim();
-        if (buffered.length >= 3) {
+        if (buffered.length >= 3 && gap < 90) {
           // Check local cache first
           let matchedItem = Object.values(itemCache).find(
             (i) => i.barcode.toLowerCase() === buffered.toLowerCase() ||
@@ -218,8 +235,11 @@ export default function PosBillingPage() {
               if (res.ok) {
                 const data = await res.json();
                 if (data.results && data.results.length > 0) {
-                  matchedItem = data.results[0];
-                  setItemCache((prev) => ({ ...prev, [matchedItem!.id]: matchedItem! }));
+                  const exact = (data.results as CatalogItem[]).find((item) => item.barcode.toLowerCase() === buffered.toLowerCase());
+                  if (exact) {
+                    matchedItem = exact;
+                    setItemCache((prev) => ({ ...prev, [exact.id]: exact }));
+                  }
                 }
               }
             } catch (err) {
@@ -228,7 +248,7 @@ export default function PosBillingPage() {
           }
 
           if (matchedItem) {
-            addItemWithFEFO(matchedItem.id, 1, "pack");
+            addItemWithFEFO(matchedItem.id, 1, "pack", matchedItem);
             success("Barcode Scanned", `${matchedItem.name} added to cart via scanner.`);
             barcodeBufferRef.current = "";
             e.preventDefault();
@@ -250,20 +270,20 @@ export default function PosBillingPage() {
   }, [itemCache]);
 
   // Multi-batch FEFO auto-split logic
-  const addItemWithFEFO = (itemId: string, requestedUnits = 1, unitMode: "pack" | "loose" = "pack") => {
-    const item = getItem(itemId);
+  const addItemWithFEFO = (itemId: string, requestedUnits = 1, unitMode: "pack" | "loose" = "pack", matchedItem?: CatalogItem) => {
+    const item = matchedItem || getItem(itemId);
     if (!item) return;
 
     const multiplier = unitMode === "pack" ? item.packSize : 1;
     const reqBase = Math.max(1, Math.round(requestedUnits * multiplier));
 
-    const todayIso = new Date().toISOString().slice(0, 10);
+    const todayIso = indiaDate();
     const validBatches = item.batches
       .filter((b) => b.availableQtyBase > 0 && !isBatchExpired(b.expiryDate, todayIso))
       .sort((a, b) => a.expiryDate.localeCompare(b.expiryDate));
 
     if (validBatches.length === 0) {
-      warning("Out of Stock", `${item.name} has no unexpired stock available. Opening salt substitutes.`);
+      warning("Out of Stock", `${item.name} has no unexpired stock available. Showing matching store stock.`);
       setSubstituteItem(item);
       return;
     }
@@ -313,7 +333,7 @@ export default function PosBillingPage() {
     } else if (e.key === "Enter") {
       e.preventDefault();
       const raw = searchQuery.trim();
-      if (!raw && searchResults.length === 0) return;
+      if (isSearching || !raw && searchResults.length === 0) return;
 
       let qty = 1;
       const match = raw.match(/^(\d+)\s*\*\s*(.+)$/);
@@ -323,7 +343,7 @@ export default function PosBillingPage() {
 
       const itemToSelect = searchResults[highlightedSearchIndex] || searchResults[0];
       if (itemToSelect) {
-        addItemWithFEFO(itemToSelect.id, qty, "pack");
+        addItemWithFEFO(itemToSelect.id, qty, "pack", itemToSelect);
         setSelectedCatalogItem(itemToSelect);
       } else {
         warning("Not Found", `No matching medicine found for "${raw}"`);
@@ -332,6 +352,11 @@ export default function PosBillingPage() {
       setSearchQuery("");
     }
   };
+
+  useEffect(() => {
+    const query = new URLSearchParams(window.location.search).get("q");
+    if (query) setSearchQuery(query.slice(0, 100));
+  }, []);
 
   // Cart calculations
   let hasRestrictedSchedule = false;
@@ -391,7 +416,12 @@ export default function PosBillingPage() {
     const bill: HeldBill = {
       id: `held_${Date.now()}`,
       date: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-      patientName: patientName || "Walk-in Patient",
+      patientName,
+      patientAddress,
+      customerId,
+      doctorId,
+      paymentMode,
+      discount: billDiscountRupees,
       lines: [...cartLines],
     };
     setHeldBills((prev) => [...prev, bill]);
@@ -400,12 +430,19 @@ export default function PosBillingPage() {
     setPatientAddress("");
     setCustomerId("");
     setDoctorId("");
+    setPaymentMode("cash");
+    setBillDiscountRupees("0");
     success("Bill Held", `Bill parked in hold memory (${heldBills.length + 1} held).`);
   };
 
   const recallBill = (bill: HeldBill) => {
     setCartLines(bill.lines);
-    setPatientName(bill.patientName !== "Walk-in Patient" ? bill.patientName : "");
+    setPatientName(bill.patientName);
+    setPatientAddress(bill.patientAddress);
+    setCustomerId(bill.customerId);
+    setDoctorId(bill.doctorId);
+    setPaymentMode(bill.paymentMode);
+    setBillDiscountRupees(bill.discount);
     setHeldBills((prev) => prev.filter((b) => b.id !== bill.id));
     setShowRecallModal(false);
     success("Bill Recalled", "Held bill loaded into counter terminal.");
@@ -413,8 +450,14 @@ export default function PosBillingPage() {
 
   // Checkout and Print
   const handleCheckout = async () => {
+    if (checkoutLock.current) return;
     if (cartLines.length === 0) {
       error("Empty Cart", "Add at least one medicine before checkout.");
+      return;
+    }
+
+    if (paymentMode === "credit" && !customerId) {
+      warning("Customer required", "Select a customer before posting a credit sale.");
       return;
     }
 
@@ -424,6 +467,8 @@ export default function PosBillingPage() {
       return;
     }
 
+    checkoutLock.current = true;
+    setCheckingOut(true);
     try {
       const payload = {
         customerId: customerId || undefined,
@@ -441,10 +486,14 @@ export default function PosBillingPage() {
         })),
       };
 
+      const body = JSON.stringify(payload);
+      if (checkoutRequest.current?.body !== body) {
+        checkoutRequest.current = { body, id: crypto.randomUUID() };
+      }
       const res = await fetch("/api/pos", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ ...payload, requestId: checkoutRequest.current.id }),
       });
 
       if (!res.ok) {
@@ -453,16 +502,17 @@ export default function PosBillingPage() {
       }
 
       const saleResult = await res.json();
+      checkoutRequest.current = null;
       success("Bill Dispensed", `Invoice ${saleResult.invoiceNo} generated successfully.`);
 
       // Open 3-in-1 Print Modal with dynamic offline NPCI UPI QR code
       const doc = doctors.find((d) => d.id === doctorId);
-      const upiUri = buildUpiUri({
-        pa: shop.gstin ? `${shop.gstin}@upi` : "pharmapilot@upi",
+      const upiUri = paymentMode === "upi" && shop.upiVpa ? buildUpiUri({
+        pa: shop.upiVpa,
         pn: shop.name || "PharmaPilot Pharmacy",
         am: paiseToRupeesStr(saleResult.totalPaise),
         tn: `Invoice ${saleResult.invoiceNo}`,
-      });
+      }) : "";
 
       setPrintModalData({
         ...saleResult,
@@ -473,7 +523,7 @@ export default function PosBillingPage() {
         paymentMode,
         lines: computedLines,
         upiUri,
-        upiQrSvg: generateQrSvg(upiUri, 130),
+        upiQrSvg: upiUri ? await generateQrSvg(upiUri, 130).catch(() => "") : "",
       });
 
       // Clear counter state
@@ -486,11 +536,14 @@ export default function PosBillingPage() {
       loadCatalog(); // Refresh catalog stock levels
     } catch (err: any) {
       error("Checkout Failed", err.message || "Failed to process sale.");
+    } finally {
+      checkoutLock.current = false;
+      setCheckingOut(false);
     }
   };
 
   return (
-    <div className="h-[calc(100vh-64px)] flex flex-col gap-3 pb-2 select-none">
+    <div className="lg:h-[calc(100dvh-106px)] flex flex-col gap-3 pb-2 select-none">
       {/* Top Counter Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm shrink-0">
         <div className="flex flex-wrap items-center gap-2 flex-1">
@@ -622,7 +675,7 @@ export default function PosBillingPage() {
       {/* Main Split-Pane Workspace: Left 60% Cart, Right 40% Search & Batch/Salt Card */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 flex-1 min-h-0">
         {/* Left 60% (7 cols): Running Cart Table & Checkout Summary */}
-        <div className="lg:col-span-7 flex flex-col rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-hidden">
+        <div className="lg:col-span-7 min-w-0 flex flex-col rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-hidden">
           {/* Cart Header */}
           <div className="px-4 py-2.5 border-b border-slate-200 dark:border-navy-700 flex items-center justify-between bg-slate-50/50 dark:bg-navy-900/30">
             <div className="flex items-center gap-2">
@@ -640,7 +693,7 @@ export default function PosBillingPage() {
           </div>
 
           {/* Cart Table */}
-          <div className="flex-1 overflow-y-auto">
+          <div className="max-h-96 flex-1 overflow-auto lg:max-h-none">
             {computedLines.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center text-center p-8 text-slate-400">
                 <ShoppingCart className="w-10 h-10 stroke-[1.5] text-slate-300 dark:text-slate-600 mb-2" />
@@ -763,7 +816,7 @@ export default function PosBillingPage() {
                         <div className="flex items-center justify-center gap-1">
                           <button
                             onClick={() => line.item && setSubstituteItem(line.item)}
-                            title="Find Salt Substitute"
+                            title="Compare matching stock"
                             className="p-1 rounded text-slate-400 hover:text-teal-600 hover:bg-slate-100 dark:hover:bg-navy-700 transition-colors"
                           >
                             <ArrowRightLeft className="w-3.5 h-3.5 stroke-[2]" />
@@ -817,11 +870,11 @@ export default function PosBillingPage() {
 
               <button
                 onClick={handleCheckout}
-                disabled={cartLines.length === 0}
+                disabled={cartLines.length === 0 || checkingOut}
                 className="inline-flex items-center gap-2 px-5 py-2 text-sm font-semibold rounded-md bg-teal-600 hover:bg-teal-700 text-white shadow-sm transition-colors disabled:opacity-50"
               >
                 <Printer className="w-4 h-4 stroke-[2]" />
-                <span>Save & Print Invoice</span>
+                <span>{checkingOut ? "Saving invoice…" : "Save & Print Invoice"}</span>
               </button>
             </div>
           </div>
@@ -863,15 +916,22 @@ export default function PosBillingPage() {
           <div className="flex-1 rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-hidden flex flex-col min-h-0">
             <div className="px-3 py-2 border-b border-slate-200 dark:border-navy-700 bg-slate-50/50 dark:bg-navy-900/30 flex items-center justify-between">
               <span className="text-xs font-semibold text-navy-900 dark:text-slate-100">
-                Medicine Catalog ({searchResults.length})
+                Store medicines ({searchResults.length})
               </span>
               <span className="text-[10px] text-slate-400 font-mono">FEFO Prioritized</span>
             </div>
 
             <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-navy-700">
+              {searchResults.length === 0 && (
+                <p role="status" className="p-4 text-sm text-slate-500">
+                  {loading || isSearching ? "Searching store stock…" :
+                    searchResponse?.term === searchTerm && searchResponse?.failed ? "Search is unavailable. Try another search." :
+                    searchTerm ? "No matching store item." : "No medicines in store inventory."}
+                </p>
+              )}
               {searchResults.map((item) => {
                 const earliestBatch = item.batches
-                  .filter((b) => b.availableQtyBase > 0)
+                  .filter((b) => b.availableQtyBase > 0 && !isBatchExpired(b.expiryDate, indiaDate()))
                   .sort((a, b) => a.expiryDate.localeCompare(b.expiryDate))[0];
 
                 return (
@@ -894,7 +954,7 @@ export default function PosBillingPage() {
                         )}
                       </div>
                       <div className="text-[10px] text-slate-400 mt-0.5">
-                        {item.genericName} · Rack: {item.rackLocation || "General"}
+                        {[item.genericName, item.manufacturer, item.rackLocation && `Rack ${item.rackLocation}`].filter(Boolean).join(" · ")}
                       </div>
                     </div>
 
@@ -947,7 +1007,7 @@ export default function PosBillingPage() {
                   className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border border-teal-200 dark:border-teal-800 bg-teal-50 dark:bg-teal-950/40 text-teal-700 dark:text-teal-300 hover:bg-teal-100 transition-colors"
                 >
                   <ArrowRightLeft className="w-3 h-3 stroke-[2]" />
-                  <span>Salt Substitutes</span>
+                  <span>Matching stock</span>
                 </button>
               </div>
 
@@ -986,11 +1046,11 @@ export default function PosBillingPage() {
                 <div className="flex items-center gap-2">
                   <ArrowRightLeft className="w-4 h-4 text-teal-600 stroke-[2]" />
                   <h3 className="font-bold text-sm text-navy-900 dark:text-slate-100">
-                    Bio-Equivalent Salt Substitutes
+                    Matching composition in store
                   </h3>
                 </div>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Same salt formulation: <strong className="text-teal-700 dark:text-teal-300">{substituteItem.genericName}</strong>
+                  Recorded composition: <strong className="text-teal-700 dark:text-teal-300">{substituteItem.genericName}</strong>
                 </p>
               </div>
 
@@ -1004,29 +1064,27 @@ export default function PosBillingPage() {
 
             <div className="flex-1 overflow-y-auto p-4 space-y-3">
               {(() => {
-                const targetSalt = substituteItem.genericName.trim().toLowerCase();
-                const substitutes = catalog
-                  .filter((i) => i.id !== substituteItem.id && i.genericName.trim().toLowerCase() === targetSalt)
-                  .map((sub) => {
-                    const subBatch = sub.batches
-                      .filter((b) => b.availableQtyBase > 0)
-                      .sort((a, b) => a.expiryDate.localeCompare(b.expiryDate))[0];
-                    const refBatch = substituteItem.batches[0];
-                    const savingsPaise =
-                      refBatch && subBatch ? Math.max(0, refBatch.mrpPaise - subBatch.mrpPaise) : 0;
-                    return { sub, subBatch, savingsPaise };
-                  })
-                  .sort((a, b) => b.savingsPaise - a.savingsPaise);
+                if (matchingStock?.itemId !== substituteItem.id) {
+                  return <p role="status" className="text-sm">Loading store stock…</p>;
+                }
+                if (matchingStock.failed) return <p role="alert" className="text-sm">Matching stock could not be loaded.</p>;
+                const substitutes = matchingStock.items
+                  .filter((item) => item.id !== substituteItem.id)
+                  .flatMap((sub) => {
+                    const subBatch = sub.batches.find((batch) =>
+                      batch.availableQtyBase > 0 && !isBatchExpired(batch.expiryDate, indiaDate()));
+                    return subBatch ? [{ sub, subBatch }] : [];
+                  });
 
                 if (substitutes.length === 0) {
                   return (
                     <div className="text-center py-12 text-slate-400 text-xs">
-                      No other medicines with the exact same active salt formula in stock.
+                      No other in-stock items share this recorded composition.
                     </div>
                   );
                 }
 
-                return substitutes.map(({ sub, subBatch, savingsPaise }) => (
+                return substitutes.map(({ sub, subBatch }) => (
                   <div
                     key={sub.id}
                     className="p-3 rounded-lg border border-slate-200 dark:border-navy-700 bg-slate-50/60 dark:bg-navy-800 flex items-center justify-between"
@@ -1034,11 +1092,6 @@ export default function PosBillingPage() {
                     <div>
                       <div className="flex items-center gap-2">
                         <span className="font-bold text-xs text-navy-900 dark:text-slate-100">{sub.name}</span>
-                        {savingsPaise > 0 && (
-                          <span className="px-1.5 py-0.2 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
-                            Save {formatINR(savingsPaise)}
-                          </span>
-                        )}
                       </div>
                       <div className="text-[11px] text-slate-500 mt-1">
                         Stock: <strong className="font-mono text-slate-700 dark:text-slate-300">{sub.totalStockBase} {sub.baseUnit}</strong> · Rack {sub.rackLocation}
@@ -1050,13 +1103,13 @@ export default function PosBillingPage() {
 
                     <button
                       onClick={() => {
-                        addItemWithFEFO(sub.id, 1, "pack");
+                        setSelectedCatalogItem(sub);
+                        setSearchQuery(sub.name);
                         setSubstituteItem(null);
-                        success("Substituted", `Added ${sub.name} to bill.`);
                       }}
                       className="px-3 py-1.5 text-xs font-semibold rounded-md bg-teal-600 hover:bg-teal-700 text-white shadow-sm transition-colors"
                     >
-                      Substitute
+                      View stock
                     </button>
                   </div>
                 ));
@@ -1189,19 +1242,20 @@ export default function PosBillingPage() {
 
       {/* 3-in-1 Print Modal with NPCI Offline UPI QR Code */}
       {printModalData && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-navy-950/60 backdrop-blur-sm p-4 overflow-y-auto">
-          <div className="w-full max-w-2xl rounded-lg bg-white shadow-2xl p-6 text-slate-900 border border-slate-200 my-auto">
+        <div role="dialog" aria-modal="true" aria-labelledby="sale-receipt-title" className="sale-receipt-overlay fixed inset-0 z-50 flex items-center justify-center bg-navy-950/60 backdrop-blur-sm p-4 overflow-y-auto">
+          <div className="sale-receipt-panel w-full max-w-2xl rounded-lg bg-white shadow-2xl p-6 text-slate-900 border border-slate-200 my-auto">
             {/* Modal Controls Header */}
-            <div className="flex items-center justify-between pb-3 border-b border-slate-200 no-print">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200 no-print">
               <div className="flex items-center gap-2">
                 <Printer className="w-5 h-5 text-teal-600 stroke-[2]" />
-                <h3 className="font-bold text-sm text-navy-900">
+                <h3 id="sale-receipt-title" className="font-bold text-sm text-navy-900">
                   GST Tax Invoice — {printModalData.invoiceNo}
                 </h3>
               </div>
 
               <div className="flex items-center gap-1.5">
                 <button
+                  aria-pressed={printFormat === "80mm"}
                   onClick={() => setPrintFormat("80mm")}
                   className={`px-2.5 py-1 text-xs font-medium rounded border ${
                     printFormat === "80mm" ? "bg-teal-600 text-white border-teal-600" : "bg-slate-50 border-slate-200"
@@ -1210,6 +1264,7 @@ export default function PosBillingPage() {
                   80mm Thermal
                 </button>
                 <button
+                  aria-pressed={printFormat === "58mm"}
                   onClick={() => setPrintFormat("58mm")}
                   className={`px-2.5 py-1 text-xs font-medium rounded border ${
                     printFormat === "58mm" ? "bg-teal-600 text-white border-teal-600" : "bg-slate-50 border-slate-200"
@@ -1218,6 +1273,7 @@ export default function PosBillingPage() {
                   58mm Compact
                 </button>
                 <button
+                  aria-pressed={printFormat === "a4"}
                   onClick={() => setPrintFormat("a4")}
                   className={`px-2.5 py-1 text-xs font-medium rounded border ${
                     printFormat === "a4" ? "bg-teal-600 text-white border-teal-600" : "bg-slate-50 border-slate-200"
@@ -1226,6 +1282,7 @@ export default function PosBillingPage() {
                   A4 Tax Invoice
                 </button>
                 <button
+                  aria-label="Close invoice preview"
                   onClick={() => setPrintModalData(null)}
                   className="p-1 rounded text-slate-400 hover:text-slate-600 ml-2"
                 >
@@ -1236,7 +1293,8 @@ export default function PosBillingPage() {
 
             {/* Printable Invoice Container */}
             <div
-              className={`mt-4 mx-auto p-4 bg-white border border-slate-200 text-slate-900 ${
+              data-paper={printFormat}
+              className={`sale-receipt mt-4 mx-auto p-4 bg-white border border-slate-200 text-slate-900 ${
                 printFormat === "58mm" ? "max-w-[260px] text-[11px]" : printFormat === "80mm" ? "max-w-[360px] text-xs" : "w-full text-xs"
               }`}
             >
@@ -1291,19 +1349,23 @@ export default function PosBillingPage() {
               </div>
 
               {/* Totals & Offline NPCI UPI QR */}
-              <div className="py-3 flex items-center justify-between">
+              <div className={`py-3 flex items-center ${printModalData.upiQrSvg ? "justify-between" : "justify-end"}`}>
                 {/* Dynamic Offline NPCI QR Code */}
-                <div className="flex flex-col items-center">
+                {printModalData.upiQrSvg && <div className="flex flex-col items-center">
                   <div
                     className="p-1 border border-slate-200 rounded"
                     dangerouslySetInnerHTML={{ __html: printModalData.upiQrSvg }}
                   />
-                  <span className="text-[9px] font-semibold text-slate-500 mt-0.5">Scan to Pay via UPI</span>
-                </div>
+                  <span className="text-[9px] font-semibold text-slate-500 mt-0.5">UPI payment QR</span>
+                </div>}
 
                 <div className="text-right space-y-0.5 text-xs">
                   <div>Taxable: <span className="font-mono">{formatINR(printModalData.subtotalPaise)}</span></div>
-                  <div>CGST + SGST: <span className="font-mono">{formatINR(printModalData.cgstPaise + printModalData.sgstPaise)}</span></div>
+                  {printModalData.igstPaise > 0 ? (
+                    <div>IGST: <span className="font-mono">{formatINR(printModalData.igstPaise)}</span></div>
+                  ) : (
+                    <div>CGST + SGST: <span className="font-mono">{formatINR(printModalData.cgstPaise + printModalData.sgstPaise)}</span></div>
+                  )}
                   <div>Round-off: <span className="font-mono">{formatINR(printModalData.roundOffPaise)}</span></div>
                   <div className="text-sm font-bold font-mono text-navy-900 pt-1 border-t border-slate-300">
                     Grand Total: {formatINR(printModalData.totalPaise)}
@@ -1312,7 +1374,7 @@ export default function PosBillingPage() {
               </div>
 
               <div className="text-center text-[9px] text-slate-500 pt-2 border-t border-slate-200">
-                Goods sold taken back within 3 days with bill. Get well soon!
+                Keep this invoice for your records.
               </div>
             </div>
 

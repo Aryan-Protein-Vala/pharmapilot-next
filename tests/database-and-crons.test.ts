@@ -2,7 +2,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { createClient } from '@libsql/client';
 import { initDatabase, closeDb, getDb } from '@/lib/db';
-import { seedDatabase } from '@/lib/seed';
+import { seedDatabase } from './fixtures/seed';
 import {
   scanChronicRefills,
   detectChronicCondition,

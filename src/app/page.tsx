@@ -66,7 +66,7 @@ interface DashboardData {
 }
 
 export default function DashboardPage() {
-  const { info, success } = useToast();
+  const { error } = useToast();
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -77,9 +77,11 @@ export default function DashboardPage() {
       if (res.ok) {
         const json = await res.json();
         setData(json);
+      } else {
+        throw new Error("Dashboard data could not be loaded.");
       }
     } catch (err) {
-      console.error("Failed to load dashboard metrics", err);
+      error("Dashboard unavailable", "Try syncing the dashboard again.");
     } finally {
       setLoading(false);
     }
@@ -91,72 +93,46 @@ export default function DashboardPage() {
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto">
-      {/* Top Banner & Quick Operations Bar */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-2 border-b border-slate-200 dark:border-navy-800">
+      <section className="flex flex-col gap-5 rounded-2xl border border-teal-900 bg-gradient-to-br from-[#102d38] to-navy-900 p-5 text-white shadow-sm sm:p-7 lg:flex-row lg:items-end lg:justify-between">
         <div>
-          <div className="flex items-center gap-2">
-            <h2 className="text-xl font-bold tracking-tight text-navy-900 dark:text-slate-100">
-              Pharmacy Operations Overview
-            </h2>
-            <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold bg-teal-50 text-teal-700 dark:bg-teal-950/60 dark:text-teal-300 border border-teal-200 dark:border-teal-800">
-              Live Counter
-            </span>
-          </div>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Real-time dispensing KPIs, drug regulatory compliance, and FEFO expiry radar.
-          </p>
+          <h2 className="text-2xl font-semibold tracking-tight sm:text-3xl">Pharmacy overview</h2>
+          <p className="mt-1.5 text-sm leading-6 text-slate-300">Review sales, stock levels and upcoming batch expiries.</p>
         </div>
 
-        <div className="flex items-center gap-2.5">
-          <button
-            onClick={() => {
-              fetchMetrics();
-              info("Refreshed", "Live KPIs synchronized from SQLite database.");
-            }}
-            disabled={loading}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-navy-700 transition-colors shadow-sm disabled:opacity-50"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 stroke-[2] ${loading ? "animate-spin text-teal-600" : "text-slate-500"}`} />
-            <span>Sync</span>
+        <div className="flex flex-wrap gap-2">
+          <Link href="/catalog" className="inline-flex items-center gap-2 rounded-lg border border-slate-500 px-3.5 py-2.5 text-sm font-medium text-white hover:bg-white/10">
+            <Search className="h-4 w-4" aria-hidden="true" />
+            Medicine lookup
+          </Link>
+          <Link href="/pos" className="inline-flex items-center gap-2 rounded-lg bg-teal-700 px-3.5 py-2.5 text-sm font-semibold text-white hover:bg-teal-800">
+            <Plus className="h-4 w-4" aria-hidden="true" />
+            New POS bill
+          </Link>
+          <button type="button" onClick={fetchMetrics} disabled={loading} aria-label="Refresh dashboard" className="rounded-lg border border-slate-500 px-3 hover:bg-white/10 disabled:opacity-50">
+            <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
           </button>
-
-          <Link
-            href="/purchases"
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-navy-700 transition-colors shadow-sm"
-          >
-            <Truck className="w-3.5 h-3.5 text-slate-500 stroke-[2]" />
-            <span>Purchase Entry</span>
-          </Link>
-
-          <Link
-            href="/pos"
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-md bg-teal-600 hover:bg-teal-700 text-white shadow-sm transition-colors"
-          >
-            <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
-            <span>New POS Bill</span>
-          </Link>
         </div>
-      </div>
+      </section>
 
       {/* KPI Cards Grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {/* Metric 1: Gross Sales / Today */}
         <div className="p-4 rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm">
           <div className="flex items-center justify-between text-slate-500 dark:text-slate-400">
-            <span className="text-xs font-medium uppercase tracking-wider">Gross Sales (Posted)</span>
+            <span className="text-xs font-medium uppercase tracking-wider">Sales today</span>
             <div className="w-7 h-7 rounded-md bg-teal-50 dark:bg-teal-950/60 text-teal-600 dark:text-teal-400 flex items-center justify-center">
               <TrendingUp className="w-4 h-4 stroke-[2]" />
             </div>
           </div>
           <div className="mt-2 flex items-baseline gap-2">
             <span className="text-2xl font-bold font-mono tracking-tight text-navy-900 dark:text-slate-100 tabular-nums">
-              {data ? formatINR(data.grossSalesPaise) : "₹0.00"}
+              {data ? formatINR(data.todayRevenuePaise) : "—"}
             </span>
           </div>
           <div className="mt-2 flex items-center text-[11px] text-teal-700 dark:text-teal-400">
             <ArrowUpRight className="w-3 h-3 mr-0.5 stroke-[2.5]" />
-            <span className="font-semibold">{data?.totalBillsCount ?? 0} Invoices</span>
-            <span className="text-slate-400 dark:text-slate-500 ml-1">posted in registry</span>
+            <span className="font-semibold">{data?.todayBillCount ?? "—"} invoices</span>
+            <span className="text-slate-400 dark:text-slate-500 ml-1">posted today</span>
           </div>
         </div>
 
@@ -170,7 +146,7 @@ export default function DashboardPage() {
           </div>
           <div className="mt-2 flex items-baseline gap-2">
             <span className="text-2xl font-bold font-mono tracking-tight text-navy-900 dark:text-slate-100 tabular-nums">
-              {data ? formatINR(data.customerReceivablesPaise) : "₹0.00"}
+              {data ? formatINR(data.customerReceivablesPaise) : "—"}
             </span>
           </div>
           <div className="mt-2 text-[11px] text-slate-500 dark:text-slate-400">
@@ -188,13 +164,13 @@ export default function DashboardPage() {
           </div>
           <div className="mt-2 flex items-baseline gap-2">
             <span className="text-2xl font-bold font-mono tracking-tight text-amber-600 dark:text-amber-400 tabular-nums">
-              {data?.nearExpiryCount ?? 0}
+              {data?.nearExpiryCount ?? "—"}
             </span>
             <span className="text-xs text-slate-500 dark:text-slate-400">Batches &lt; 60d</span>
           </div>
           <div className="mt-2 text-[11px] text-amber-700 dark:text-amber-400">
             <span>Expired Quarantined: </span>
-            <span className="font-semibold tabular-nums">{data?.expiredCount ?? 0} Batches</span>
+            <span className="font-semibold tabular-nums">{data?.expiredCount ?? "—"} Batches</span>
           </div>
         </div>
 
@@ -208,45 +184,13 @@ export default function DashboardPage() {
           </div>
           <div className="mt-2 flex items-baseline gap-2">
             <span className="text-2xl font-bold font-mono tracking-tight text-navy-900 dark:text-slate-100 tabular-nums">
-              {data?.lowStockReordersCount ?? 0}
+              {data?.lowStockReordersCount ?? "—"}
             </span>
             <span className="text-xs text-slate-500 dark:text-slate-400">SKUs below threshold</span>
           </div>
           <div className="mt-2 text-[11px] text-slate-500 dark:text-slate-400">
             <span>Schedule Registered: </span>
-            <span className="font-semibold text-teal-600 dark:text-teal-400">{data?.scheduleCount ?? 0} Records</span>
-          </div>
-        </div>
-      </div>
-
-      {/* Solid Flat Status Bars: Operational Health & Compliance */}
-      <div className="p-4 rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm space-y-3">
-        <div className="flex items-center justify-between text-xs font-medium text-navy-900 dark:text-slate-200">
-          <span className="uppercase tracking-wider">Inventory Health Distribution</span>
-          <span className="text-slate-500 dark:text-slate-400 font-mono">FEFO & Stock Compliance: 94.2%</span>
-        </div>
-        <div className="w-full h-3 rounded bg-slate-100 dark:bg-navy-900 flex overflow-hidden">
-          <div className="bg-teal-600 h-full" style={{ width: "72%" }} title="Adequate Unexpired Stock (72%)" />
-          <div className="bg-amber-500 h-full" style={{ width: "16%" }} title="Near Expiry <= 60d (16%)" />
-          <div className="bg-rose-500 h-full" style={{ width: "8%" }} title="Low Stock Reorders (8%)" />
-          <div className="bg-slate-400 h-full" style={{ width: "4%" }} title="Quarantined (4%)" />
-        </div>
-        <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-600 dark:text-slate-400 pt-1">
-          <div className="flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-sm bg-teal-600" />
-            <span>Optimal Stock (72%)</span>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-sm bg-amber-500" />
-            <span>Near Expiry &lt; 60d (16%)</span>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-sm bg-rose-500" />
-            <span>Reorder Triggered (8%)</span>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-sm bg-slate-400" />
-            <span>Quarantined Expired (4%)</span>
+            <span className="font-semibold text-teal-600 dark:text-teal-400">{data?.scheduleCount ?? "—"} Records</span>
           </div>
         </div>
       </div>
@@ -317,7 +261,7 @@ export default function DashboardPage() {
                 ) : (
                   <tr>
                     <td colSpan={7} className="py-6 text-center text-slate-400">
-                      No sales recorded yet. Click "New POS Bill" to start dispensing.
+                      {loading ? "Loading invoices…" : data ? "No sales recorded yet." : "Invoice data is unavailable."}
                     </td>
                   </tr>
                 )}
@@ -360,17 +304,17 @@ export default function DashboardPage() {
                   <div className="mt-1.5 flex items-center justify-between pt-1 border-t border-slate-200/60 dark:border-navy-700/60">
                     <span className="text-[10px] font-semibold text-teal-700 dark:text-teal-400">{exp.schedule}</span>
                     <Link
-                      href="/pos"
+                      href={`/pos?q=${encodeURIComponent(exp.medicine)}`}
                       className="text-[10px] font-medium text-teal-600 dark:text-teal-400 hover:underline"
                     >
-                      Prioritize at Counter
+                      Find at counter
                     </Link>
                   </div>
                 </div>
               ))
             ) : (
               <div className="text-center py-8 text-xs text-slate-400">
-                All batches in inventory have &gt; 60 days of shelf life.
+                {loading ? "Loading batch alerts…" : data ? "No upcoming batch expiries in the next 60 days." : "Batch alerts are unavailable."}
               </div>
             )}
           </div>

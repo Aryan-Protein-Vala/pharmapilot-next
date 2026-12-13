@@ -1,0 +1,7 @@
+{$ERP_DOMAIN} {
+	header Strict-Transport-Security "max-age=31536000"
+	request_body {
+		max_size 10MB
+	}
+	reverse_proxy app:3000
+}

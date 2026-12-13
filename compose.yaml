@@ -1,0 +1,43 @@
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: file:/data/pharmapilot.db
+      ERP_INSTANCE_ID: ${ERP_INSTANCE_ID:?Set a unique ERP_INSTANCE_ID in .env}
+      CATALOG_DB_PATH: /data/reference.sqlite
+      ERP_USERNAME: ${ERP_USERNAME:?Set ERP_USERNAME in .env}
+      ERP_PASSWORD: ${ERP_PASSWORD:?Set ERP_PASSWORD in .env}
+      ERP_ORIGIN: https://${ERP_DOMAIN:?Set ERP_DOMAIN in .env}
+      ERP_UPI_VPA: ${ERP_UPI_VPA:-}
+      CRON_SECRET: ${CRON_SECRET:-}
+    volumes:
+      - erp-data:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+    security_opt:
+      - no-new-privileges:true
+
+  gateway:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      ERP_DOMAIN: ${ERP_DOMAIN:?Set ERP_DOMAIN in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  erp-data:
+  caddy-data:
+  caddy-config:

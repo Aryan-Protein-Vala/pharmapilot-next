@@ -164,22 +164,10 @@ export async function scanChronicRefills(options?: {
   const asOf = options?.asOfDate ? new Date(options.asOfDate) : new Date();
   const asOfMs = asOf.getTime();
 
-  // Fetch shop profile
-  let shopName = 'PharmaPilot Wellness Pharmacy';
-  let shopPhone = '+91 98765 43210';
-  let shopGstin = '29AABCU9603R1ZM';
-
-  try {
-    const shopRes = await dbClient.execute('SELECT name, phone, gstin FROM shop_profile WHERE id = 1');
-    if (shopRes.rows.length > 0) {
-      const row = shopRes.rows[0];
-      if (row.name) shopName = String(row.name);
-      if (row.phone) shopPhone = String(row.phone);
-      if (row.gstin) shopGstin = String(row.gstin);
-    }
-  } catch {
-    // If shop_profile not initialized, use defaults
-  }
+  const shopRes = await dbClient.execute('SELECT name, phone, gstin FROM shop_profile WHERE id = 1');
+  const shopName = String(shopRes.rows[0]?.name ?? '');
+  const shopPhone = String(shopRes.rows[0]?.phone ?? '');
+  const shopGstin = String(shopRes.rows[0]?.gstin ?? '');
 
   // Fetch all posted sales items with item, batch and party details
   const salesQuery = `

@@ -1,5 +1,5 @@
-// src/lib/seed.ts — Production Seeder with Authentic Indian Pharma Data & CDSCO Masters
-import { getDb, initDatabase } from './db';
+// Isolated test fixtures for stock, billing and compliance regression tests.
+import { getDb, initDatabase } from '@/lib/db';
 import type { Client } from '@libsql/client';
 
 export interface SeedResult {
@@ -127,12 +127,12 @@ export async function seedDatabase(clientToUse?: Client): Promise<SeedResult> {
   // 3. Default Admin & Pharmacist Users
   await db.execute({
     sql: `INSERT OR REPLACE INTO users (id, name, username, pin_or_password_hash, role_id, active, created_at)
-          VALUES ('user_admin', 'System Administrator', 'admin', 'admin123', 'role_owner', 1, ?)`,
+          VALUES ('user_admin', 'System Administrator', 'admin', 'disabled', 'role_owner', 1, ?)`,
     args: [nowIso],
   });
   await db.execute({
     sql: `INSERT OR REPLACE INTO users (id, name, username, pin_or_password_hash, role_id, active, created_at)
-          VALUES ('user_pharmacist', 'Rahul Sharma', 'pharmacist', '1234', 'role_pharmacist', 1, ?)`,
+          VALUES ('user_pharmacist', 'Rahul Sharma', 'pharmacist', 'disabled', 'role_pharmacist', 1, ?)`,
     args: [nowIso],
   });
 
