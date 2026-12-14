@@ -59,7 +59,7 @@ export async function getDashboardMetrics() {
   const db = await ensureDbReady();
   const todayIso = indiaDate();
 
-  // Execute all independent KPI queries concurrently in parallel
+  // Read dashboard metrics together using one database connection.
   const [
     salesTodayRes,
     allSalesRes,
@@ -69,26 +69,26 @@ export async function getDashboardMetrics() {
     lowStockRes,
     recentSalesRes,
     schedCountRes,
-  ] = await Promise.all([
-    db.execute({
+  ] = await db.batch([
+    {
       sql: `SELECT COUNT(*) as bill_count, COALESCE(SUM(total_paise), 0) as revenue_paise
             FROM sales_invoices
             WHERE invoice_date = ? AND status = 'posted'`,
       args: [todayIso],
-    }),
-    db.execute(`
+    },
+    `
       SELECT COUNT(*) as total_bills, COALESCE(SUM(total_paise), 0) as gross_sales_paise
       FROM sales_invoices WHERE status = 'posted'
-    `),
-    db.execute(`
+    `,
+    `
       SELECT id, name, type, phone, opening_balance_paise, opening_balance_type
       FROM parties WHERE is_active = 1
-    `),
-    db.execute(`
+    `,
+    `
       SELECT party_id, SUM(debit_paise) as total_debit, SUM(credit_paise) as total_credit
       FROM ledger_entries GROUP BY party_id
-    `),
-    db.execute(`
+    `,
+    `
       SELECT
         sm.batch_id,
         b.item_id, b.batch_no, b.expiry_date, b.mrp_paise,
@@ -101,8 +101,8 @@ export async function getDashboardMetrics() {
       HAVING SUM(sm.qty_base_signed) > 0
       ORDER BY b.expiry_date ASC
       LIMIT 100
-    `),
-    db.execute(`
+    `,
+    `
       SELECT
         sm.item_id,
         i.name, i.base_unit, i.reorder_level, i.reorder_qty,
@@ -114,8 +114,8 @@ export async function getDashboardMetrics() {
       HAVING SUM(sm.qty_base_signed) <= i.reorder_level
       ORDER BY current_stock ASC
       LIMIT 15
-    `),
-    db.execute(`
+    `,
+    `
       SELECT
         s.id, s.invoice_no, s.invoice_date, s.patient_name, s.payment_mode,
         s.subtotal_paise, s.cgst_paise, s.sgst_paise, s.igst_paise, s.total_paise,
@@ -126,9 +126,9 @@ export async function getDashboardMetrics() {
       WHERE s.status = 'posted'
       ORDER BY s.invoice_date DESC, s.created_at DESC
       LIMIT 6
-    `),
-    db.execute(`SELECT COUNT(*) as count FROM schedule_register`),
-  ]);
+    `,
+    `SELECT COUNT(*) as count FROM schedule_register`,
+  ], 'read');
 
   const todayBillCount = Number(salesTodayRes.rows[0]?.bill_count || 0);
   const todayRevenuePaise = Number(salesTodayRes.rows[0]?.revenue_paise || 0);

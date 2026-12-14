@@ -1,3 +1,5 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { attachDatabasePool } from '@vercel/functions';
 import { Pool, type PoolClient, type QueryResult } from 'pg';
 import type { InArgs, InStatement, ResultSet, Row, TransactionMode } from '@libsql/client';
 
@@ -64,18 +66,34 @@ export class PostgresDatabase implements StoreDatabase {
     url.searchParams.delete('sslrootcert');
     url.searchParams.delete('uselibpqcompat');
     const ca = process.env.DATABASE_CA_CERT?.replaceAll('\\n', '\n');
+    const hosted = process.env.VERCEL === '1';
+    const supabaseSessionPool = url.hostname.endsWith('.pooler.supabase.com') && (!url.port || url.port === '5432');
     this.pool = new Pool({
       connectionString: url.href,
       ssl: local && sslMode === 'disable' ? false : { rejectUnauthorized: true, ...(ca ? { ca } : {}) },
-      max: 4,
-      idleTimeoutMillis: 5000,
+      max: hosted && supabaseSessionPool ? 1 : 4,
+      idleTimeoutMillis: hosted ? 500 : 5000,
       connectionTimeoutMillis: 10_000,
     });
+    if (hosted) attachDatabasePool(this.pool);
     this.pool.on('error', (error) => console.error('Idle PostgreSQL connection closed', 'code' in error ? error.code : error.name));
   }
 
+  private async connect(): Promise<PoolClient> {
+    // Retry only refused connections. No transaction or user query has run yet.
+    for (const backoff of [150, 400, 800]) {
+      try {
+        return await this.pool.connect();
+      } catch (error) {
+        if (!(error instanceof Error) || !error.message.includes('EMAXCONNSESSION')) throw error;
+        await delay(backoff + Math.floor(Math.random() * 100));
+      }
+    }
+    return this.pool.connect();
+  }
+
   private async use<T>(work: (client: PoolClient) => Promise<T>, schema = true, writer = false) {
-    const client = await this.pool.connect();
+    const client = await this.connect();
     let releaseError: Error | undefined;
     try {
       await client.query('BEGIN');
@@ -105,7 +123,7 @@ export class PostgresDatabase implements StoreDatabase {
   }
 
   async transaction(mode: TransactionMode = 'write'): Promise<DatabaseTransaction> {
-    const client = await this.pool.connect();
+    const client = await this.connect();
     let closed = false;
     function release(error?: Error) {
       if (!closed) {
