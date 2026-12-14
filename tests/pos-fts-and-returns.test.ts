@@ -10,6 +10,8 @@ import {
   getSaleInvoiceForReturn,
   commitSaleInvoice,
   getPosCatalog,
+  createMedicineMaster,
+  getDayClosingSummary,
 } from '@/lib/db-service';
 import { GET as searchGet } from '@/app/api/pos/search/route';
 import { GET as returnsGet, POST as returnsPost } from '@/app/api/pos/returns/route';
@@ -363,4 +365,34 @@ describe('3. POS Next.js API Routes', () => {
     expect(json.success).toBe(true);
     expect(json.returnNo).toMatch(/^SRN-\d{4}-\d{4}$/);
   });
+});
+
+it('refunds discounted packs by base quantity and rejects repeated or mismatched returns', async () => {
+  const medicine = await createMedicineMaster({
+    name: 'QA refund pack', packSize: 10, gstRateBp: 1200,
+    initialBatch: { batchNo: 'QA-REFUND', expiryDate: '2099-08-31', mrpPaise: 5000, quantity: 20 },
+  });
+  const batchId = medicine.initialBatch!.batchId;
+  const sale = await commitSaleInvoice({
+    paymentMode: 'cash', billDiscountPaise: 300,
+    lines: [{ itemId: medicine.id, batchId, unitMode: 'pack', qty: 1, discountPct: 10 }],
+  });
+  expect(sale.totalPaise).toBe(4200);
+  const cashBefore = await getDayClosingSummary();
+  const line = { itemId: medicine.id, batchId, qtyBase: 5, ratePaise: 5000, disposition: 'restock' as const };
+  const request = { originalInvoiceNo: sale.invoiceNo, reason: 'QA return', refundMode: 'cash' as const, items: [line] };
+  const first = await processSalesReturn(request);
+  expect(first.totalPaise).toBe(2100);
+  expect((await getSaleInvoiceForReturn(sale.invoiceNo))?.items[0]).toMatchObject({ remaining_qty_base: 5, rate_paise: 420 });
+  await expect(processSalesReturn({ ...request, items: [{ ...line, qtyBase: 6 }] })).rejects.toThrow(/remaining/);
+  const another = await createMedicineMaster({ name: 'QA other return medicine' });
+  await expect(processSalesReturn({ ...request, originalInvoiceNo: undefined, items: [{ ...line, itemId: another.id }] }))
+    .rejects.toThrow(/does not belong/);
+  const final = await processSalesReturn(request);
+  expect(first.totalPaise + final.totalPaise).toBe(sale.totalPaise);
+  expect((await getSaleInvoiceForReturn(sale.invoiceNo))?.items[0]?.remaining_qty_base).toBe(0);
+  await expect(processSalesReturn(request)).rejects.toThrow(/remaining/);
+  const cashAfter = await getDayClosingSummary();
+  expect(cashAfter.cashRefundsPaise - cashBefore.cashRefundsPaise).toBe(sale.totalPaise);
+  expect(cashBefore.expectedCashPaise - cashAfter.expectedCashPaise).toBe(sale.totalPaise);
 });

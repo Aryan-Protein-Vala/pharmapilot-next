@@ -22,7 +22,7 @@ import {
   ArrowLeft,
   RefreshCw,
 } from "lucide-react";
-import { formatINR, paiseToRupeesStr, rupeesToPaise } from "@/lib/money";
+import { formatINR, paiseToRupeesStr, proratedPaise, rupeesToPaise } from "@/lib/money";
 
 export interface ReturnSlipLine {
   id: string;
@@ -37,6 +37,19 @@ export interface ReturnSlipLine {
   ratePaise: number;
   disposition: "restock" | "damage" | "expiry_writeoff";
   maxQty?: number;
+  gstRateBp?: number;
+  invoiceBasis?: { billedQty: number; returnedQty: number; totalPaise: number; taxPaise: number };
+}
+
+function returnAmounts(line: ReturnSlipLine) {
+  if (line.invoiceBasis) {
+    const { billedQty, returnedQty, totalPaise, taxPaise } = line.invoiceBasis;
+    const taxable = proratedPaise(totalPaise - taxPaise, billedQty, returnedQty, line.qtyBase);
+    const tax = proratedPaise(taxPaise, billedQty, returnedQty, line.qtyBase);
+    return { total: taxable + tax, tax };
+  }
+  const total = line.qtyBase * line.ratePaise;
+  return { total, tax: total - Math.round(total * 10000 / (10000 + (line.gstRateBp ?? 0))) };
 }
 
 interface SalesReturnModalProps {
@@ -155,16 +168,16 @@ export function SalesReturnModal({
       const sale = data.sale || data.invoice;
       setLookedUpInvoice(sale);
       setLookedUpItems(data.items || []);
-      if (sale?.customer_id) {
-        setCustomerId(sale.customer_id);
-      }
-      if (sale?.patient_name) {
-        setPatientName(sale.patient_name);
-      }
+      setReturnLines([]);
+      setSelectedManualItem(null);
+      setManualQuery("");
+      setCustomerId(sale?.customer_id || "");
+      setPatientName(sale?.patient_name || "");
     } catch (err: any) {
       setErrorMessage(err.message || "Invoice lookup failed");
       setLookedUpInvoice(null);
       setLookedUpItems([]);
+      setReturnLines((lines) => lines.filter((line) => !line.invoiceBasis));
     } finally {
       setIsSearchingInvoice(false);
     }
@@ -181,8 +194,9 @@ export function SalesReturnModal({
     }
     setErrorMessage("");
 
-    const billedQty = Number(item.qty_base || 1);
-    const unitRatePaise = Number(item.rate_paise || item.mrp_paise || 0);
+    const remainingQty = Number(item.remaining_qty_base);
+    if (remainingQty <= 0) return;
+    const unitRatePaise = Number(item.rate_paise);
 
     const line: ReturnSlipLine = {
       id: `ret_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -192,11 +206,13 @@ export function SalesReturnModal({
       batchNo: item.batch_no,
       expiryDate: item.expiry_date,
       baseUnit: item.base_unit || "TAB",
-      qtyBase: billedQty,
+      qtyBase: remainingQty,
       rateRupees: paiseToRupeesStr(unitRatePaise),
       ratePaise: unitRatePaise,
       disposition: "restock",
-      maxQty: billedQty,
+      maxQty: remainingQty,
+      invoiceBasis: { billedQty: Number(item.qty_base), returnedQty: Number(item.returned_qty_base),
+        totalPaise: Number(item.refund_total_paise), taxPaise: Number(item.refund_tax_paise) },
     };
 
     setReturnLines((prev) => [...prev, line]);
@@ -204,6 +220,7 @@ export function SalesReturnModal({
 
   // Add line manually
   const addManualLine = () => {
+    if (lookedUpInvoice) return;
     if (!selectedManualItem) {
       setErrorMessage("Select a medicine first.");
       return;
@@ -240,6 +257,7 @@ export function SalesReturnModal({
       rateRupees: paiseToRupeesStr(unitRatePaise),
       ratePaise: unitRatePaise,
       disposition: "restock",
+      gstRateBp: Number(selectedManualItem.gstRateBp ?? 0),
     };
 
     setReturnLines((prev) => [...prev, line]);
@@ -270,13 +288,10 @@ export function SalesReturnModal({
   };
 
   // Return Totals
-  const totalReturnPaise = returnLines.reduce(
-    (sum, l) => sum + Math.round(l.qtyBase * l.ratePaise),
-    0
-  );
-  const gstRateBp = 1200; // 12% standard GST
-  const taxablePaise = Math.round((totalReturnPaise * 10000) / (10000 + gstRateBp));
-  const taxPaise = totalReturnPaise - taxablePaise;
+  const returnTotals = returnLines.map(returnAmounts);
+  const totalReturnPaise = returnTotals.reduce((sum, line) => sum + line.total, 0);
+  const taxPaise = returnTotals.reduce((sum, line) => sum + line.tax, 0);
+  const taxablePaise = totalReturnPaise - taxPaise;
 
   // Submit Sales Return
   const handleSubmitReturn = async () => {
@@ -294,7 +309,7 @@ export function SalesReturnModal({
     try {
       setIsSubmitting(true);
       const payload = {
-        originalInvoiceNo: lookupInvoiceNo.trim() || undefined,
+        originalInvoiceNo: lookedUpInvoice?.invoice_no,
         customerId: customerId || undefined,
         refundMode,
         reason: reason.trim() || "Customer Medicine Return (Grahak Wapsi)",
@@ -481,11 +496,12 @@ export function SalesReturnModal({
                           <div>
                             <div className="font-semibold text-navy-900 dark:text-slate-100">{itm.item_name}</div>
                             <div className="text-[10px] text-slate-400 font-mono">
-                              Batch: {itm.batch_no} · Billed: {itm.qty_base} {itm.base_unit} · {formatINR(itm.rate_paise)}
+                              Batch: {itm.batch_no} · Returnable: {itm.remaining_qty_base} of {itm.qty_base} {itm.base_unit}
                             </div>
                           </div>
                           <button
                             onClick={() => addLineFromInvoice(itm)}
+                            disabled={itm.remaining_qty_base <= 0}
                             className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-semibold rounded bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800 hover:bg-teal-100 transition-colors"
                           >
                             <Plus className="w-3 h-3 stroke-[2.5]" />
@@ -505,13 +521,17 @@ export function SalesReturnModal({
                     <Package className="w-3.5 h-3.5 text-teal-600 stroke-[2]" />
                     Option 2: Manual Medicine Search
                   </span>
-                  <span className="text-[10px] text-slate-400 font-mono">FTS5 Debounced (150ms)</span>
+                  {lookedUpInvoice && <button type="button" className="text-xs text-teal-700" onClick={() => {
+                    setLookedUpInvoice(null); setLookedUpItems([]); setLookupInvoiceNo("");
+                    setReturnLines([]); setCustomerId(""); setPatientName("");
+                  }}>Clear linked invoice</button>}
                 </div>
 
                 <div className="relative">
                   <input
                     type="text"
                     placeholder="Search name, salt, or barcode..."
+                    disabled={Boolean(lookedUpInvoice)}
                     value={manualQuery}
                     onChange={(e) => setManualQuery(e.target.value)}
                     className="w-full h-8 pl-8 pr-3 text-xs rounded-md border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-teal-500"
@@ -650,6 +670,7 @@ export function SalesReturnModal({
                               step="0.01"
                               min={0}
                               value={l.rateRupees}
+                              readOnly={Boolean(l.invoiceBasis)}
                               onChange={(e) => updateLine(l.id, { rateRupees: e.target.value })}
                               className="w-20 h-7 text-right font-mono rounded border border-slate-200 dark:border-navy-700 bg-slate-50 dark:bg-navy-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-teal-500"
                             />
@@ -666,7 +687,7 @@ export function SalesReturnModal({
                             </select>
                           </td>
                           <td className="px-3 py-2 text-right font-mono font-bold text-navy-900 dark:text-slate-100">
-                            {formatINR(Math.round(l.qtyBase * l.ratePaise))}
+                            {formatINR(returnAmounts(l).total)}
                           </td>
                           <td className="px-2 py-2 text-center">
                             <button
@@ -696,6 +717,7 @@ export function SalesReturnModal({
                   <div className="relative">
                     <select
                       value={customerId}
+                      disabled={Boolean(lookedUpInvoice?.customer_id)}
                       onChange={(e) => {
                         setCustomerId(e.target.value);
                         const c = customers.find((cust) => cust.id === e.target.value);

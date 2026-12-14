@@ -92,6 +92,14 @@ export function roundInvoicePaise(exactTotalPaise: Paise): { roundedTotalPaise: 
   };
 }
 
+/** Allocate a share of a known total without losing paise across partial returns. */
+export function proratedPaise(total: Paise, whole: number, offset: number, quantity: number): Paise {
+  if (whole === 0) return 0;
+  const denominator = BigInt(whole);
+  const rounded = (units: number) => (BigInt(total) * BigInt(units) + denominator / 2n) / denominator;
+  return Number(rounded(offset + quantity) - rounded(offset));
+}
+
 const ONES = [
   '', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten',
   'Eleven', 'Twelve', 'Thirteen', 'Fourteen', 'Fifteen', 'Sixteen', 'Seventeen', 'Eighteen', 'Nineteen'

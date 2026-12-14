@@ -126,6 +126,7 @@ interface DayClosingData {
   purchases: {
     cashPaise: number;
   };
+  cashRefundsPaise: number;
   expectedCashPaise: number;
   isClosed: boolean;
   existingClosing: any;
@@ -518,7 +519,7 @@ export default function AccountsPage() {
           <div className="mt-1 text-xl font-bold font-mono text-teal-700 dark:text-teal-400 tabular-nums">
             {formatINR(closingData?.expectedCashPaise || 0)}
           </div>
-          <span className="text-[10px] text-slate-400">Sales + Khata Receipts - Expenses</span>
+          <span className="text-[10px] text-slate-400">Cash collected less expenses, purchases and refunds</span>
         </div>
 
         <div className="p-3.5 rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm">
@@ -920,6 +921,10 @@ export default function AccountsPage() {
                   <span className="font-mono font-semibold text-rose-600">
                     -{formatINR(closingData?.purchases.cashPaise || 0)}
                   </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-600 dark:text-slate-400">Cash refunds</span>
+                  <span className="font-mono text-rose-600 dark:text-rose-400">-{formatINR(closingData?.cashRefundsPaise || 0)}</span>
                 </div>
 
                 <div className="pt-2 flex justify-between font-bold text-sm bg-slate-50 dark:bg-navy-900/40 p-2 rounded">

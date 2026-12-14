@@ -6,7 +6,7 @@ import { validatePrescriptionCompliance, isRestrictedSchedule } from './complian
 import { indiaDate, isBatchExpired, daysUntilExpiry, parseExpiryInput } from './dates';
 import { parsePackString } from './units';
 import { createHash, randomUUID } from 'node:crypto';
-import { rupeesToPaise, formatINR, paiseToRupeesStr } from './money';
+import { rupeesToPaise, formatINR, paiseToRupeesStr, proratedPaise } from './money';
 import { hasStoreIdentity } from './store-profile';
 import { PostgresDatabase, type StoreDatabase as Client, type DatabaseTransaction as Transaction } from './postgres';
 import { cookies } from 'next/headers';
@@ -798,6 +798,40 @@ export interface ProcessSalesReturnPayload {
   }>;
 }
 
+async function getRefundableInvoiceItems(db: Pick<Client, 'execute'>, saleId: string, invoiceTotalPaise: number) {
+  const { rows } = await db.execute({
+    sql: `SELECT MIN(si.id) AS sale_item_id, si.item_id, si.batch_id, SUM(si.qty_base) AS qty_base,
+            SUM(si.line_total_paise) AS line_total_paise, SUM(si.tax_paise) AS tax_paise,
+            i.name AS item_name, i.base_unit, b.batch_no, b.expiry_date,
+            COALESCE((SELECT SUM(sri.qty_base) FROM sales_return_items sri
+              JOIN sales_returns sr ON sr.id = sri.return_id
+              WHERE sr.original_sale_id = si.sale_id AND sri.item_id = si.item_id AND sri.batch_id = si.batch_id), 0) AS returned_qty_base
+          FROM sales_items si JOIN items i ON i.id = si.item_id JOIN batches b ON b.id = si.batch_id
+          WHERE si.sale_id = ?
+          GROUP BY si.sale_id, si.item_id, si.batch_id, i.name, i.base_unit, b.batch_no, b.expiry_date
+          ORDER BY si.item_id, si.batch_id`,
+    args: [saleId],
+  });
+  const gross = rows.reduce((total, row) => total + Number(row.line_total_paise), 0);
+  let offset = 0;
+  return rows.map((row) => {
+    const billed = Number(row.qty_base);
+    const returned = Number(row.returned_qty_base);
+    const originalTotal = Number(row.line_total_paise);
+    const refundable = proratedPaise(invoiceTotalPaise, gross, offset, originalTotal);
+    offset += originalTotal;
+    return {
+      sale_item_id: String(row.sale_item_id), item_name: String(row.item_name), base_unit: String(row.base_unit),
+      batch_no: String(row.batch_no), expiry_date: String(row.expiry_date), line_total_paise: originalTotal,
+      item_id: String(row.item_id), batch_id: String(row.batch_id), qty_base: billed,
+      returned_qty_base: returned, remaining_qty_base: Math.max(0, billed - returned),
+      refund_total_paise: refundable,
+      refund_tax_paise: proratedPaise(Number(row.tax_paise), originalTotal, 0, Math.min(originalTotal, refundable)),
+      rate_paise: proratedPaise(refundable, billed, 0, 1),
+    };
+  });
+}
+
 /**
  * Process Sales Return / Customer Credit Note (Grahak Wapsi).
  * - Restores stock to batches if disposition == 'restock' via stock_movements (movement_type: 'sale_return').
@@ -809,15 +843,17 @@ export async function processSalesReturn(payload: ProcessSalesReturnPayload) {
     const todayIso = indiaDate();
     const nowIso = new Date().toISOString();
 
-    if (!payload.items || payload.items.length === 0) {
+    if (!Array.isArray(payload.items) || payload.items.length === 0) {
       throw new Error('At least one item is required for a sales return.');
     }
 
+    if (payload.refundMode !== 'cash' && payload.refundMode !== 'credit') throw new Error('Select a valid refund method.');
+    const originalInvoiceNo = payload.originalInvoiceNo?.trim();
     for (const item of payload.items) {
-      if (!item.qtyBase || item.qtyBase <= 0) {
+      if (!Number.isSafeInteger(item.qtyBase) || item.qtyBase <= 0) {
         throw new Error(`Invalid return quantity (${item.qtyBase}) for item ${item.itemId}`);
       }
-      if (item.ratePaise < 0) {
+      if (!originalInvoiceNo && (!Number.isSafeInteger(item.ratePaise) || item.ratePaise < 0)) {
         throw new Error(`Invalid return rate (${item.ratePaise}) for item ${item.itemId}`);
       }
     }
@@ -831,16 +867,22 @@ export async function processSalesReturn(payload: ProcessSalesReturnPayload) {
     let originalSaleId: string | null = null;
     let customerId = payload.customerId || null;
 
-    if (payload.originalInvoiceNo) {
+    const invoiceItems = new Map<string, Awaited<ReturnType<typeof getRefundableInvoiceItems>>[number]>();
+    if (originalInvoiceNo) {
       const saleRes = await db.execute({
-        sql: `SELECT id, customer_id FROM sales_invoices WHERE UPPER(invoice_no) = ?`,
-        args: [payload.originalInvoiceNo.trim().toUpperCase()],
+        sql: `SELECT id, customer_id, total_paise FROM sales_invoices
+              WHERE status = 'posted' AND (UPPER(invoice_no) = ? OR id = ?)`,
+        args: [originalInvoiceNo.toUpperCase(), originalInvoiceNo],
       });
-      if (saleRes.rows.length > 0) {
-        originalSaleId = String(saleRes.rows[0].id);
-        if (!customerId && saleRes.rows[0].customer_id) {
-          customerId = String(saleRes.rows[0].customer_id);
-        }
+      const sale = saleRes.rows[0];
+      if (!sale) throw new Error('The original posted invoice was not found.');
+      originalSaleId = String(sale.id);
+      if (sale.customer_id) {
+        if (customerId && customerId !== sale.customer_id) throw new Error('The selected customer does not match the original invoice.');
+        customerId = String(sale.customer_id);
+      }
+      for (const item of await getRefundableInvoiceItems(db, originalSaleId, Number(sale.total_paise))) {
+        invoiceItems.set(item.batch_id, item);
       }
     }
 
@@ -864,6 +906,7 @@ export async function processSalesReturn(payload: ProcessSalesReturnPayload) {
     let taxPaise = 0;
     let totalPaise = 0;
     const processedLines: any[] = [];
+    const submittedByBatch = new Map<string, number>();
 
     for (const line of payload.items) {
       const itemRes = await db.execute({
@@ -874,22 +917,28 @@ export async function processSalesReturn(payload: ProcessSalesReturnPayload) {
       if (!itemRow) throw new Error(`Medicine not found: ${line.itemId}`);
 
       const batchRes = await db.execute({
-        sql: `SELECT id, batch_no, expiry_date FROM batches WHERE id = ?`,
-        args: [line.batchId],
+        sql: `SELECT id, batch_no, expiry_date FROM batches WHERE id = ? AND item_id = ?`,
+        args: [line.batchId, line.itemId],
       });
       const batchRow = batchRes.rows[0];
-      if (!batchRow) throw new Error(`Batch not found: ${line.batchId}`);
+      if (!batchRow) throw new Error('The selected batch does not belong to this medicine.');
 
-      const gstRateBp = Number(itemRow.gst_rate_bp ?? 1200);
-      const tax = computeLineTax({
-        qty: line.qtyBase,
-        ratePaise: line.ratePaise,
-        discountPctBp: 0,
-        gstRateBp,
-        taxInclusive: true,
-        shopStateCode: shopState,
-        partyStateCode: custState,
-      });
+      let tax: { taxablePaise: number; taxPaise: number; lineTotalPaise: number };
+      if (originalSaleId) {
+        const original = invoiceItems.get(line.batchId);
+        if (!original || original.item_id !== line.itemId) throw new Error('This medicine and batch were not billed on the original invoice.');
+        const submitted = submittedByBatch.get(line.batchId) ?? 0;
+        if (submitted + line.qtyBase > original.remaining_qty_base) throw new Error('Return quantity exceeds the quantity remaining on the original invoice.');
+        submittedByBatch.set(line.batchId, submitted + line.qtyBase);
+        const offset = original.returned_qty_base + submitted;
+        const taxablePaise = proratedPaise(original.refund_total_paise - original.refund_tax_paise, original.qty_base, offset, line.qtyBase);
+        const taxPaise = proratedPaise(original.refund_tax_paise, original.qty_base, offset, line.qtyBase);
+        tax = { taxablePaise, taxPaise, lineTotalPaise: taxablePaise + taxPaise };
+      } else {
+        tax = computeLineTax({ qty: line.qtyBase, ratePaise: line.ratePaise, discountPctBp: 0,
+          gstRateBp: Number(itemRow.gst_rate_bp ?? 1200), taxInclusive: true,
+          shopStateCode: shopState, partyStateCode: custState });
+      }
 
       subtotalPaise += tax.taxablePaise;
       taxPaise += tax.taxPaise;
@@ -899,7 +948,7 @@ export async function processSalesReturn(payload: ProcessSalesReturnPayload) {
         itemId: line.itemId,
         batchId: line.batchId,
         qtyBase: line.qtyBase,
-        ratePaise: line.ratePaise,
+        ratePaise: originalSaleId ? Math.round(tax.lineTotalPaise / line.qtyBase) : line.ratePaise,
         taxablePaise: tax.taxablePaise,
         taxPaise: tax.taxPaise,
         lineTotalPaise: tax.lineTotalPaise,
@@ -1074,33 +1123,17 @@ export async function getSaleInvoiceForReturn(invoiceNo: string) {
         p.name as customer_name, p.phone as customer_phone
       FROM sales_invoices s
       LEFT JOIN parties p ON p.id = s.customer_id
-      WHERE UPPER(s.invoice_no) = ? OR s.id = ?
+      WHERE s.status = 'posted' AND (UPPER(s.invoice_no) = ? OR s.id = ?)
     `,
-    args: [cleanNo, cleanNo],
+    args: [cleanNo, invoiceNo.trim()],
   });
 
   const sale = saleRes.rows[0];
   if (!sale) return null;
 
-  const itemsRes = await db.execute({
-    sql: `
-      SELECT
-        si.id as sale_item_id, si.item_id, si.batch_id, si.qty_base, si.rate_paise,
-        si.mrp_paise, si.line_total_paise, si.gst_rate_bp,
-        i.name as item_name, i.base_unit, b.batch_no, b.expiry_date,
-        u.unit_name as sale_unit, u.qty_in_base_unit as pack_size
-      FROM sales_items si
-      JOIN items i ON i.id = si.item_id
-      JOIN batches b ON b.id = si.batch_id
-      LEFT JOIN item_units u ON u.item_id = i.id AND u.is_default_sale = 1
-      WHERE si.sale_id = ?
-    `,
-    args: [sale.id],
-  });
-
   return {
     sale,
-    items: itemsRes.rows,
+    items: await getRefundableInvoiceItems(db, String(sale.id), Number(sale.total_paise)),
   };
 }
 
@@ -3039,9 +3072,14 @@ export async function getDayClosingSummary(dateIso?: string, dbClient?: Transact
     args: [closingDate],
   });
   const cashPurchasesPaise = Number(cashPurchasesRes.rows[0]?.amt || 0);
+  const cashRefunds = await db.execute({
+    sql: `SELECT COALESCE(SUM(total_paise), 0) AS amt FROM sales_returns WHERE return_date = ? AND refund_mode = 'cash'`,
+    args: [closingDate],
+  });
+  const cashRefundsPaise = Number(cashRefunds.rows[0]?.amt || 0);
 
   // Expected Cash in Drawer
-  const expectedCashPaise = cashSalesPaise + khataCashPaise - cashExpensesPaise - cashPurchasesPaise;
+  const expectedCashPaise = cashSalesPaise + khataCashPaise - cashExpensesPaise - cashPurchasesPaise - cashRefundsPaise;
 
   // Check if day is already closed in cash_closings
   const existingRes = await db.execute({
@@ -3077,6 +3115,7 @@ export async function getDayClosingSummary(dateIso?: string, dbClient?: Transact
     purchases: {
       cashPaise: cashPurchasesPaise,
     },
+    cashRefundsPaise,
     expectedCashPaise,
     isClosed: !!existingClosing,
     existingClosing,
