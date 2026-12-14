@@ -25,7 +25,7 @@ The local public Indian Medicine Dataset snapshot contains 253,950 distinct refe
 
 ## Vercel deployment
 
-Create one Vercel project and one Supabase PostgreSQL project per client. Connect each Vercel project to the release branch. In Supabase, use **Connect → Transaction pooler** and copy the URI for port `6543`. Replace its password placeholder with the percent-encoded database password. Use a separate Supabase project for Preview if you need to sign in there. [Supabase connection modes](https://supabase.com/docs/guides/database/connecting-to-postgres)
+Create one Vercel project and one Supabase PostgreSQL project per client. Connect each Vercel project to the release branch. In Supabase, use **Connect → Session pooler** for port `5432`. **Connect → Transaction pooler** on port `6543` is also supported and is Supabase’s recommended option for serverless deployments when available. Use the URI from the selected mode and replace its password placeholder with the percent-encoded database password. Use a separate Supabase project for Preview if you need to sign in there. [Supabase connection modes](https://supabase.com/docs/guides/database/connecting-to-postgres)
 
 Set these in Vercel Project Settings → Environment Variables. Keep production values separate from Preview and use a separate empty database for staging.
 
@@ -42,7 +42,7 @@ Set these in Vercel Project Settings → Environment Variables. Keep production 
 Example format using placeholders:
 
 ```dotenv
-DATABASE_URL=postgresql://postgres.<project-ref>:<encoded-database-password>@<pooler-host>:6543/postgres?sslmode=verify-full
+DATABASE_URL=postgresql://postgres.<project-ref>:<encoded-database-password>@<pooler-host>:5432/postgres?sslmode=verify-full
 ERP_INSTANCE_ID=pharmacy-one
 ERP_USERNAME=owner
 ERP_PASSWORD=<owner-password-you-choose>
