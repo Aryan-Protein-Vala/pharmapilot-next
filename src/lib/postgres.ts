@@ -16,9 +16,17 @@ export interface StoreDatabase {
   close(): void | Promise<void>;
 }
 
-const setSchema = 'SET LOCAL search_path TO pharmapilot, pg_catalog';
-const storeLock = 'SELECT pg_advisory_xact_lock(5066824, 1)';
 const numericTypes = new Set([20, 1700]); // Aggregate counts and sums in PostgreSQL.
+
+export function schemaIdentifier(value: string) {
+  if (!/^[a-z][a-z0-9_]{0,62}$/.test(value)) throw new Error('Invalid database schema.');
+  return `"${value}"`;
+}
+
+export function tenantSchema(id: string) {
+  if (!/^[a-f0-9]{32}$/.test(id)) throw new Error('Invalid pharmacy ID.');
+  return `pharmacy_${id}`;
+}
 
 function toPostgres(statement: string) {
   let position = 0;
@@ -45,13 +53,22 @@ async function run(client: PoolClient, statement: InStatement, passedArgs?: InAr
   const args = typeof statement === 'string' ? passedArgs : statement.args;
   if (args && !Array.isArray(args)) throw new Error('Use positional SQL parameters for store queries.');
   const values = args?.map((value) => value instanceof ArrayBuffer ? Buffer.from(value) : value);
-  return resultFor(await client.query(toPostgres(sql), values));
+  const result = await client.query(toPostgres(sql), values);
+  return Array.isArray(result) ? { rows: [], rowsAffected: 0 } : resultFor(result);
 }
 
 export class PostgresDatabase implements StoreDatabase {
   private readonly pool: Pool;
+  private readonly schemaName: string;
+  private readonly setSchema: string;
 
-  constructor(connectionString: string) {
+  constructor(connectionString: string | Pool, schema = 'pharmapilot') {
+    this.schemaName = schemaIdentifier(schema);
+    this.setSchema = `SET LOCAL search_path TO ${this.schemaName}, pg_catalog`;
+    if (typeof connectionString !== 'string') {
+      this.pool = connectionString;
+      return;
+    }
     let url: URL;
     try {
       url = new URL(connectionString);
@@ -79,6 +96,14 @@ export class PostgresDatabase implements StoreDatabase {
     this.pool.on('error', (error) => console.error('Idle PostgreSQL connection closed', 'code' in error ? error.code : error.name));
   }
 
+  forSchema(schema: string) {
+    return new PostgresDatabase(this.pool, schema);
+  }
+
+  private lock(client: PoolClient) {
+    return client.query('SELECT pg_advisory_xact_lock(5066824, hashtext($1))', [this.schemaName]);
+  }
+
   private async connect(): Promise<PoolClient> {
     // Retry only refused connections. No transaction or user query has run yet.
     for (const backoff of [150, 400, 800]) {
@@ -97,8 +122,8 @@ export class PostgresDatabase implements StoreDatabase {
     let releaseError: Error | undefined;
     try {
       await client.query('BEGIN');
-      if (schema) await client.query(setSchema);
-      if (writer) await client.query(storeLock);
+      if (schema) await client.query(this.setSchema);
+      if (writer) await this.lock(client);
       const result = await work(client);
       await client.query('COMMIT');
       return result;
@@ -133,8 +158,8 @@ export class PostgresDatabase implements StoreDatabase {
     }
     try {
       await client.query(mode === 'read' ? 'BEGIN READ ONLY' : 'BEGIN');
-      await client.query(setSchema);
-      if (mode === 'write') await client.query(storeLock);
+      await client.query(this.setSchema);
+      if (mode === 'write') await this.lock(client);
     } catch (error) {
       release(error instanceof Error ? error : new Error('Database connection setup failed.'));
       throw error;
@@ -164,9 +189,9 @@ export class PostgresDatabase implements StoreDatabase {
 
   async initialize(schema: string, instance: string | undefined) {
     await this.use(async (client) => {
-      const find = await client.query("SELECT to_regclass('pharmapilot.settings') AS settings");
+      const find = await client.query('SELECT to_regclass($1) AS settings', [`${this.schemaName}.settings`]);
       if (find.rows[0]?.settings) {
-        const metadata = await client.query("SELECT key, value FROM pharmapilot.settings WHERE key IN ('deployment_instance_id', 'postgres_schema_version')");
+        const metadata = await client.query(`SELECT key, value FROM ${this.schemaName}.settings WHERE key IN ('deployment_instance_id', 'postgres_schema_version')`);
         const entries = new Map(metadata.rows.map(({ key, value }) => [key, value]));
         if (entries.get('deployment_instance_id') !== instance) {
           throw new Error('This PostgreSQL workspace belongs to another deployment.');
@@ -175,9 +200,9 @@ export class PostgresDatabase implements StoreDatabase {
         throw new Error('The PostgreSQL workspace schema version is unsupported.');
       }
 
-      await client.query('CREATE SCHEMA pharmapilot');
-      await client.query(setSchema);
-      await client.query('REVOKE ALL ON SCHEMA pharmapilot FROM PUBLIC');
+      await client.query(`CREATE SCHEMA ${this.schemaName}`);
+      await client.query(this.setSchema);
+      await client.query(`REVOKE ALL ON SCHEMA ${this.schemaName} FROM PUBLIC`);
       await client.query(schema);
       await client.query("INSERT INTO settings (key, value) VALUES ('deployment_instance_id', $1), ('postgres_schema_version', '1')", [instance]);
     }, false, true);

@@ -25,7 +25,11 @@ The local public Indian Medicine Dataset snapshot contains 253,950 distinct refe
 
 ## Vercel deployment
 
-Create one Vercel project and one Supabase PostgreSQL project per client. Connect each Vercel project to the release branch. In Supabase, use **Connect → Session pooler** for port `5432`. **Connect → Transaction pooler** on port `6543` is also supported and is Supabase’s recommended option for serverless deployments when available. Use the URI from the selected mode and replace its password placeholder with the percent-encoded database password. Use a separate Supabase project for Preview if you need to sign in there. [Supabase connection modes](https://supabase.com/docs/guides/database/connecting-to-postgres)
+Connect the Vercel project to the release branch. In Supabase, use **Connect → Session pooler** for port `5432`. **Connect → Transaction pooler** on port `6543` is also supported and is Supabase’s recommended option for serverless deployments when available. Use the URI from the selected mode and replace its password placeholder with the percent-encoded database password. Use a separate Supabase project for Preview if you need to sign in there. [Supabase connection modes](https://supabase.com/docs/guides/database/connecting-to-postgres)
+
+For a multi-pharmacy deployment, set `ERP_PLATFORM_MODE=1`. The platform administrator signs in with `ERP_USERNAME` and `ERP_PASSWORD` and a blank workspace code. They create the pharmacy and its initial owner at `/platform` and share its workspace sign-in link and first password privately. Each pharmacy's accounts and operations are scoped to its workspace. The application uses one private PostgreSQL schema per pharmacy and a separate schema for the platform registry and sign-in accounts. Back up the entire PostgreSQL database so the registry and pharmacy schemas can be restored together.
+
+Enabling platform mode leaves any earlier single-workspace data in the original schema. Existing sessions require fresh sign-in and existing data and accounts do not automatically transfer into newly created pharmacies. Archiving a pharmacy prevents access and preserves its records. To run the original single-workspace deployment, omit `ERP_PLATFORM_MODE`. For platform refill scans, include `workspace=<code>` with the existing cron authorization so each scan runs for one pharmacy.
 
 Set these in Vercel Project Settings → Environment Variables. Keep production values separate from Preview and use a separate empty database for staging.
 
@@ -34,6 +38,7 @@ Set these in Vercel Project Settings → Environment Variables. Keep production 
 | `ERP_USERNAME` | The owner’s user ID, at least three letters or digits, with `.`, `_`, and `-` also allowed |
 | `ERP_PASSWORD` | An owner password you choose, at least 24 characters |
 | `ERP_INSTANCE_ID` | A unique and permanent lowercase slug for this client |
+| `ERP_PLATFORM_MODE` | Set to `1` for platform administration and multiple pharmacy workspaces |
 | `DATABASE_URL` | Supabase **transaction pooler** PostgreSQL URI, stored as sensitive |
 | `DATABASE_CA_CERT` | Optional CA certificate in PEM format if your PostgreSQL endpoint needs a custom trusted CA |
 | `ERP_ORIGIN` | Optional canonical HTTPS origin. Set it when the workspace should accept writes only on a specific domain. |

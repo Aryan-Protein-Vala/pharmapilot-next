@@ -18,6 +18,7 @@ export function useStoreProfile() {
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
+  const standalone = pathname === '/login' || pathname === '/platform';
   const [profile, setProfile] = useState<StoreProfile | null>();
   const [role, setRole] = useState<"admin" | "staff" | "local">();
   const [expanded, setExpanded] = useState(false);
@@ -31,7 +32,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    if (pathname === "/login") return;
+    if (standalone) return;
     const session = new AbortController();
     fetch("/api/auth/session", { signal: session.signal })
       .then(async (result) => {
@@ -39,10 +40,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         else if (result.ok) setRole((await result.json()).role);
       }).catch(() => {});
     return () => session.abort();
-  }, [pathname]);
+  }, [pathname, standalone]);
 
   useEffect(() => {
-    if (pathname === "/login") return;
+    if (standalone) return;
     let controller: AbortController | undefined;
     const refresh = async () => {
       controller?.abort();
@@ -63,7 +64,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       controller?.abort();
       window.removeEventListener("pharmapilot_settings_updated", refresh);
     };
-  }, [pathname]);
+  }, [pathname, standalone]);
 
   function toggleNavigation() {
     const next = !expanded;
@@ -75,7 +76,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     if (!window.matchMedia(desktop).matches) setExpanded(false);
   }
 
-  if (pathname === "/login") return children;
+  if (standalone) return children;
 
   return (
     <ToastProvider>

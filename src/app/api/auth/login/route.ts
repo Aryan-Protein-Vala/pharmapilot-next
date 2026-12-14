@@ -3,9 +3,9 @@ import { AccessError, sessionCookie, sessionLifetimeSeconds, signIn } from '@/li
 
 export async function POST(request: NextRequest) {
   try {
-    const { username, password } = await request.json();
+    const { username, password, workspace } = await request.json();
     const source = process.env.VERCEL ? request.headers.get('x-vercel-forwarded-for') || 'unknown' : 'local';
-    const token = await signIn(username, password, source);
+    const token = await signIn(username, password, source, workspace);
     const response = NextResponse.json({ ok: true });
     response.cookies.set(sessionCookie, token, {
       httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'lax', path: '/', maxAge: sessionLifetimeSeconds,

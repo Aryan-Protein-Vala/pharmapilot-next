@@ -548,7 +548,7 @@ INSERT OR IGNORE INTO roles(id, name, permissions_json) VALUES
  * Initializes the database by executing the full 25-table schema,
  * setting WAL mode, enabling foreign keys, and configuring FTS5 triggers.
  */
-const postgresSchema = SCHEMA_SQL
+export const postgresSchema = SCHEMA_SQL
   .replace(sqliteItemSearch, `
     CREATE INDEX idx_items_search_pg ON items USING GIN
       (to_tsvector('simple', name || ' ' || generic_name || ' ' || barcode));

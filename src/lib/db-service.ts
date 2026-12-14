@@ -9,11 +9,23 @@ import { createHash, randomUUID } from 'node:crypto';
 import { rupeesToPaise, formatINR, paiseToRupeesStr } from './money';
 import { hasStoreIdentity } from './store-profile';
 import { PostgresDatabase, type StoreDatabase as Client, type DatabaseTransaction as Transaction } from './postgres';
+import { cookies } from 'next/headers';
+import { principalFor, sessionCookie } from './access';
+import { pharmacyDb, platformEnabled } from './platform-db';
 
 let initializedClient: Client | undefined;
 let ready: Promise<void> | undefined;
 
 export async function ensureDbReady(): Promise<Client> {
+  if (platformEnabled()) {
+    const principal = await principalFor((await cookies()).get(sessionCookie)?.value);
+    if (!principal?.pharmacyId || principal.role === 'platform') throw new Error('A pharmacy session is required.');
+    return pharmacyDb(principal.pharmacyId);
+  }
+  return ensureLegacyDbReady();
+}
+
+export async function ensureLegacyDbReady(): Promise<Client> {
   const db = getDb();
   if (initializedClient !== db || !ready) {
     initializedClient = db;

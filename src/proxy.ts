@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { accessRequired, ownerConfig, ownerOnly, principalFor, sessionCookie } from '@/lib/access';
+import { platformEnabled } from '@/lib/platform-db';
 
 export async function proxy(request: NextRequest) {
   const path = request.nextUrl.pathname;
@@ -16,6 +17,8 @@ export async function proxy(request: NextRequest) {
     }
   }
 
+  const platformRoute = path === '/platform' || path.startsWith('/platform/') || path === '/api/platform' || path.startsWith('/api/platform/');
+  if (platformRoute && !platformEnabled()) return new NextResponse(null, { status: 404, headers });
   const publicRoute = ['/login', '/api/auth/login', '/api/auth/logout', '/api/health', '/api/cron/refills'].includes(path);
   if (!publicRoute && accessRequired()) {
     if (!ownerConfig()) {
@@ -32,7 +35,15 @@ export async function proxy(request: NextRequest) {
       if (api) return failure('Sign in to continue.', 401);
       return NextResponse.redirect(new URL('/login', request.url), { headers });
     }
-    if (principal.role !== 'admin' && ownerOnly(path, request.method)) {
+    if (platformRoute && principal.role !== 'platform') {
+      if (api) return failure('Only the platform admin can manage pharmacies.', 403);
+      return NextResponse.redirect(new URL('/', request.url), { headers });
+    }
+    if (principal.role === 'platform' && !platformRoute && path !== '/api/auth/session') {
+      if (api) return failure('Sign in to a pharmacy workspace to access store data.', 403);
+      return NextResponse.redirect(new URL('/platform', request.url), { headers });
+    }
+    if (principal.role === 'staff' && ownerOnly(path, request.method)) {
       if (api) return failure('Only the workspace admin can access this area.', 403);
       return NextResponse.redirect(new URL('/pos', request.url), { headers });
     }

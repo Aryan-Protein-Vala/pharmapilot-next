@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { ensureDbReady } from '@/lib/db-service';
 import { scanChronicRefills } from '@/lib/refills';
+import { pharmacyDb, platformDb, platformEnabled } from '@/lib/platform-db';
 
 export const dynamic = 'force-dynamic';
 
@@ -28,13 +29,22 @@ export async function GET(request: NextRequest) {
     if (!Number.isInteger(days) || days < 0 || days > 30 || !validDate) {
       return NextResponse.json({ success: false, error: 'Invalid refill scan date or threshold.' }, { status: 400, headers });
     }
-    await ensureDbReady();
-    const result = await scanChronicRefills({ daysThreshold: days, asOfDate });
+    const db = platformEnabled() ? await selectPharmacy(request.nextUrl.searchParams.get('workspace')) : await ensureDbReady();
+    if (!db) return NextResponse.json({ success: false, error: 'Specify an active workspace.' }, { status: 400, headers });
+    const result = await scanChronicRefills({ db, daysThreshold: days, asOfDate });
     return NextResponse.json(result, { headers });
   } catch (error) {
     console.error('Refill scan failed', error);
     return NextResponse.json({ success: false, error: 'Refill scan failed.' }, { status: 500, headers });
   }
+}
+
+async function selectPharmacy(workspace: string | null) {
+  if (!workspace) return null;
+  const result = await (await platformDb()).execute({
+    sql: "SELECT id FROM pharmacies WHERE code = ? AND status = 'active'", args: [workspace],
+  });
+  return typeof result.rows[0]?.id === 'string' ? pharmacyDb(result.rows[0].id) : null;
 }
 
 export const POST = GET;
