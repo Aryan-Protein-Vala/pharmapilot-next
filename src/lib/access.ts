@@ -60,7 +60,7 @@ export async function signIn(rawUsername: unknown, password: unknown, source: st
     { sql: 'DELETE FROM access_attempts WHERE until_at <= ?', args: [now] },
     ...[`account:${username}`, `source:${source.slice(0, 128)}`].map((key) => ({
       sql: `INSERT INTO access_attempts (key, until_at, count) VALUES (?, ?, 1)
-            ON CONFLICT(key) DO UPDATE SET count = count + 1 RETURNING count`,
+            ON CONFLICT(key) DO UPDATE SET count = access_attempts.count + 1 RETURNING count`,
       args: [digest(key), windowEnd],
     })),
   ], 'write');
@@ -84,11 +84,11 @@ export async function signIn(rawUsername: unknown, password: unknown, source: st
     const [salt, stored] = String(account?.password_hash || `${'0'.repeat(32)}:${'0'.repeat(64)}`).split(':');
     const key = await passwordKey(password, Buffer.from(salt, 'hex'));
     if (username === owner.username || !account || !equal(key.toString('hex'), stored)) throw new AccessError('The user ID or password is incorrect.', 401);
-    const saved = await db.execute({
+    const [saved] = await db.batch([{
       sql: `INSERT INTO access_sessions (token_hash, account_id, expires_at)
             SELECT ?, id, ? FROM access_accounts WHERE id = ? AND password_hash = ? AND active = 1`,
       args: [sessionHash, expires, account.id, account.password_hash],
-    });
+    }], 'write');
     if (!saved.rowsAffected) throw new AccessError('Sign-in details changed. Try again.', 401);
   }
   await db.batch([

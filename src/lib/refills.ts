@@ -1,6 +1,6 @@
 // src/lib/refills.ts — Automated Chronic Condition Refill Scanner & WhatsApp Click-to-Chat Generator
 import { getDb } from './db';
-import type { Client } from '@libsql/client';
+import type { StoreDatabase as Client } from './postgres';
 
 export type ChronicCondition = 'Diabetes' | 'Hypertension' | 'Cardiac' | 'Asthma';
 

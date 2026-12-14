@@ -8,7 +8,7 @@ import { parsePackString } from './units';
 import { createHash, randomUUID } from 'node:crypto';
 import { rupeesToPaise, formatINR, paiseToRupeesStr } from './money';
 import { hasStoreIdentity } from './store-profile';
-import type { Client, Transaction } from '@libsql/client';
+import { PostgresDatabase, type StoreDatabase as Client, type DatabaseTransaction as Transaction } from './postgres';
 
 let initializedClient: Client | undefined;
 let ready: Promise<void> | undefined;
@@ -20,22 +20,8 @@ export async function ensureDbReady(): Promise<Client> {
     ready = (async () => {
       const instance = process.env.ERP_INSTANCE_ID;
       if (instance && !/^[a-z0-9][a-z0-9-]{2,62}$/.test(instance)) throw new Error('Invalid ERP_INSTANCE_ID.');
-      if (process.env.VERCEL) {
-        const { rows } = await db.execute("SELECT name FROM sqlite_schema WHERE name IN ('settings', 'items', 'sales_invoices', 'parties', 'shop_profile') AND type = 'table'");
-        const tables = new Set(rows.map((row) => row.name));
-        const deploymentId = tables.has('settings')
-          ? (await db.execute("SELECT value FROM settings WHERE key = 'deployment_instance_id'")).rows[0]?.value
-          : null;
-        if (deploymentId && deploymentId !== instance) throw new Error('The store database belongs to a different deployment.');
-        if (!deploymentId) {
-          for (const table of ['items', 'sales_invoices', 'parties', 'shop_profile']) {
-            if (tables.has(table) && (await db.execute(`SELECT 1 FROM ${table} LIMIT 1`)).rows.length) {
-              throw new Error('Use a fresh database for a new hosted workspace.');
-            }
-          }
-        }
-      }
       await initDatabase(db);
+      if (db instanceof PostgresDatabase) return;
       if (!instance) return;
       await db.execute({
         sql: "INSERT OR IGNORE INTO settings (key, value) VALUES ('deployment_instance_id', ?)",
@@ -62,7 +48,7 @@ async function writeTransaction<T>(work: (transaction: Transaction) => Promise<T
     await transaction.commit();
     return result;
   } finally {
-    transaction.close();
+    await transaction.close();
   }
 }
 
@@ -111,8 +97,8 @@ export async function getDashboardMetrics() {
       FROM stock_movements sm
       JOIN batches b ON b.id = sm.batch_id
       JOIN items i ON i.id = sm.item_id
-      GROUP BY sm.batch_id
-      HAVING current_qty_base > 0
+      GROUP BY sm.batch_id, b.id, i.id
+      HAVING SUM(sm.qty_base_signed) > 0
       ORDER BY b.expiry_date ASC
       LIMIT 100
     `),
@@ -124,8 +110,8 @@ export async function getDashboardMetrics() {
       FROM stock_movements sm
       JOIN items i ON i.id = sm.item_id
       WHERE i.is_active = 1
-      GROUP BY sm.item_id
-      HAVING current_stock <= i.reorder_level
+      GROUP BY sm.item_id, i.id
+      HAVING SUM(sm.qty_base_signed) <= i.reorder_level
       ORDER BY current_stock ASC
       LIMIT 15
     `),
@@ -348,7 +334,7 @@ export async function searchPosItemsFTS(query: string, limit: number = 25, compo
     const normalized = composition.trim().slice(0, 1000);
     if (!normalized) return [];
     const matching = await db.execute({
-      sql: 'SELECT id FROM items WHERE is_active = 1 AND generic_name = ? COLLATE NOCASE ORDER BY name LIMIT ?',
+      sql: 'SELECT id FROM items WHERE is_active = 1 AND LOWER(generic_name) = LOWER(?) ORDER BY name LIMIT ?',
       args: [normalized, limit],
     });
     matchedItemIds = matching.rows.map((row) => String(row.id));
@@ -366,10 +352,18 @@ export async function searchPosItemsFTS(query: string, limit: number = 25, compo
       .filter(Boolean);
 
     if (tokens.length > 0) {
-      const ftsPattern = tokens.map((t) => `${t}*`).join(' AND ');
+      const postgres = db instanceof PostgresDatabase;
+      const ftsPattern = postgres
+        ? tokens.map((token) => `${token}:*`).join(' & ')
+        : tokens.map((token) => `${token}*`).join(' AND ');
       try {
         const ftsRes = await db.execute({
-          sql: `SELECT item_id FROM items_fts JOIN items i ON i.id = items_fts.item_id WHERE items_fts MATCH ? AND i.is_active = 1 LIMIT ?`,
+          sql: postgres
+            ? `SELECT id AS item_id FROM items WHERE is_active = 1
+                AND to_tsvector('simple', name || ' ' || generic_name || ' ' || barcode) @@ to_tsquery('simple', ?)
+                ORDER BY name LIMIT ?`
+            : `SELECT item_id FROM items_fts JOIN items i ON i.id = items_fts.item_id
+                WHERE items_fts MATCH ? AND i.is_active = 1 LIMIT ?`,
           args: [ftsPattern, limit],
         });
         for (const row of ftsRes.rows) {
@@ -383,7 +377,7 @@ export async function searchPosItemsFTS(query: string, limit: number = 25, compo
     // 2. Fallback to LIKE if FTS yielded 0 results
     if (matchedItemIds.length === 0) {
       const likeRes = await db.execute({
-        sql: `SELECT id FROM items WHERE is_active = 1 AND (name LIKE ? OR generic_name LIKE ? OR barcode = ?) LIMIT ?`,
+        sql: `SELECT id FROM items WHERE is_active = 1 AND (LOWER(name) LIKE LOWER(?) OR LOWER(generic_name) LIKE LOWER(?) OR barcode = ?) LIMIT ?`,
         args: [`%${cleanQ}%`, `%${cleanQ}%`, cleanQ, limit],
       });
       matchedItemIds = likeRes.rows.map((r) => String(r.id));
@@ -1124,7 +1118,7 @@ export async function getInventoryStock(options?: {
           i.reorder_level, i.reorder_qty, m.name as manufacturer_name
         FROM items i
         LEFT JOIN manufacturers m ON m.id = i.manufacturer_id
-        WHERE i.is_active = 1 AND (i.name LIKE ? OR i.generic_name LIKE ? OR i.barcode LIKE ?)
+        WHERE i.is_active = 1 AND (LOWER(i.name) LIKE LOWER(?) OR LOWER(i.generic_name) LIKE LOWER(?) OR i.barcode LIKE ?)
         ORDER BY i.name ASC
         LIMIT ? OFFSET ?
       `,
@@ -1744,8 +1738,8 @@ export async function getShortbookItems() {
     LEFT JOIN manufacturers m ON m.id = i.manufacturer_id
     LEFT JOIN item_units u ON u.item_id = i.id AND u.is_default_sale = 1
     WHERE i.is_active = 1
-    GROUP BY sm.item_id
-    HAVING current_stock_base <= i.reorder_level
+    GROUP BY sm.item_id, i.id, m.id, u.id
+    HAVING SUM(sm.qty_base_signed) <= i.reorder_level
     ORDER BY current_stock_base ASC, i.name ASC
     LIMIT 50
   `);
@@ -1904,8 +1898,8 @@ export async function getPurchasesCatalog() {
       FROM stock_movements sm
       JOIN batches b ON b.id = sm.batch_id
       JOIN items i ON i.id = sm.item_id
-      GROUP BY sm.batch_id
-      HAVING current_qty_base > 0
+      GROUP BY sm.batch_id, b.id, i.id
+      HAVING SUM(sm.qty_base_signed) > 0
       ORDER BY b.expiry_date ASC, i.name ASC
       LIMIT 50
     `),

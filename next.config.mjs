@@ -9,7 +9,7 @@ const nextConfig = {
   outputFileTracingRoot: fileURLToPath(new URL(".", import.meta.url)),
   turbopack: { root: fileURLToPath(new URL(".", import.meta.url)) },
   outputFileTracingIncludes: { '/api/catalog': ['./data/reference.sqlite'] },
-  serverExternalPackages: ['@libsql/client'],
+  serverExternalPackages: ['@libsql/client', 'pg'],
   devIndicators: false,
   async headers() {
     return [{

@@ -27,7 +27,7 @@ beforeAll(async () => {
     }
   }
 
-  process.env.TURSO_DATABASE_URL = `file:${TEST_DB_FILE}`;
+  process.env.DATABASE_URL = `file:${TEST_DB_FILE}`;
   testClient = createClient({ url: `file:${TEST_DB_FILE}` });
   await initDatabase(testClient);
   await seedDatabase(testClient);

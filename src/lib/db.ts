@@ -1,59 +1,63 @@
-// src/lib/db.ts — libSQL Client (Local SQLite / Turso Cloud) & Complete 25-Table Schema
+// Store schema shared by local SQLite and hosted PostgreSQL.
 import { createClient, type Client } from '@libsql/client';
-
+import { PostgresDatabase, type StoreDatabase } from './postgres';
 import path from 'node:path';
 
-let globalClient: Client | null = null;
+let globalClient: StoreDatabase | null = null;
 
-export function getDb(): Client {
-  if (!globalClient) {
-    const url = process.env.DATABASE_URL || process.env.TURSO_DATABASE_URL ||
-      `file:${path.resolve(process.cwd(), 'pharmapilot.db')}`;
+export function getDb(): StoreDatabase {
+  if (globalClient) return globalClient;
 
-    if (process.env.VERCEL && !process.env.ERP_INSTANCE_ID) {
-      throw new Error('Set a unique ERP_INSTANCE_ID for each hosted pharmacy.');
+  const url = process.env.DATABASE_URL || `file:${path.resolve(process.cwd(), 'pharmapilot.db')}`;
+  if (/^postgres(?:ql)?:\/\//i.test(url)) {
+    globalClient = new PostgresDatabase(url);
+  } else {
+    if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || !url.startsWith('file:')) {
+      throw new Error('Set DATABASE_URL to a persistent PostgreSQL database for the hosted workspace.');
     }
-    if ((process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) && url.startsWith('file:')) {
-      throw new Error('A persistent remote database is required on serverless hosting.');
-    }
-
-    const authToken = process.env.TURSO_AUTH_TOKEN;
-
-    globalClient = createClient({
-      url,
-      ...(authToken ? { authToken } : {}),
-    });
+    globalClient = createClient({ url });
   }
   return globalClient;
 }
 
-/**
- * Close and reset current client (useful in unit tests or when switching databases)
- */
 export async function closeDb(): Promise<void> {
-  if (globalClient) {
-    try {
-      await globalClient.close();
-    } catch {
-      // Ignore close errors
-    }
-    globalClient = null;
-  }
+  const client = globalClient;
+  globalClient = null;
+  await client?.close();
 }
 
-/**
- * Proxy object delegating all operations to the active libSQL client
- */
-export const db: Client = new Proxy({} as Client, {
-  get(_target, prop) {
+export const db: StoreDatabase = new Proxy({} as StoreDatabase, {
+  get(_target, prop: keyof StoreDatabase) {
     const client = getDb();
-    const val = (client as any)[prop];
-    if (typeof val === 'function') {
-      return val.bind(client);
-    }
-    return val;
+    return client[prop].bind(client);
   },
 });
+
+const sqliteItemSearch = `
+-- FTS5 Virtual Table on items(name, generic_name, barcode) kept in sync by triggers
+CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
+    item_id UNINDEXED,
+    name,
+    generic_name,
+    barcode,
+    tokenize='porter unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_items_ai AFTER INSERT ON items BEGIN
+    INSERT INTO items_fts(rowid, item_id, name, generic_name, barcode)
+    VALUES (new.rowid, new.id, new.name, new.generic_name, new.barcode);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_items_ad AFTER DELETE ON items BEGIN
+    DELETE FROM items_fts WHERE rowid = old.rowid;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_items_au AFTER UPDATE ON items BEGIN
+    DELETE FROM items_fts WHERE rowid = old.rowid;
+    INSERT INTO items_fts(rowid, item_id, name, generic_name, barcode)
+    VALUES (new.rowid, new.id, new.name, new.generic_name, new.barcode);
+END;
+`;
 
 export const SCHEMA_SQL = `
 -- PharmaPilot Complete Pharmacy ERP Schema Matching 0001_init.sql
@@ -150,31 +154,9 @@ CREATE INDEX IF NOT EXISTS idx_items_manufacturer ON items(manufacturer_id);
 CREATE INDEX IF NOT EXISTS idx_items_schedule ON items(schedule);
 CREATE INDEX IF NOT EXISTS idx_items_barcode ON items(barcode);
 CREATE INDEX IF NOT EXISTS idx_items_active ON items(is_active);
-CREATE INDEX IF NOT EXISTS idx_items_composition ON items(generic_name COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_items_composition_lower ON items(lower(generic_name));
 
--- FTS5 Virtual Table on items(name, generic_name, barcode) kept in sync by triggers
-CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
-    item_id UNINDEXED,
-    name,
-    generic_name,
-    barcode,
-    tokenize='porter unicode61'
-);
-
-CREATE TRIGGER IF NOT EXISTS trg_items_ai AFTER INSERT ON items BEGIN
-    INSERT INTO items_fts(rowid, item_id, name, generic_name, barcode)
-    VALUES (new.rowid, new.id, new.name, new.generic_name, new.barcode);
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_items_ad AFTER DELETE ON items BEGIN
-    DELETE FROM items_fts WHERE rowid = old.rowid;
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_items_au AFTER UPDATE ON items BEGIN
-    DELETE FROM items_fts WHERE rowid = old.rowid;
-    INSERT INTO items_fts(rowid, item_id, name, generic_name, barcode)
-    VALUES (new.rowid, new.id, new.name, new.generic_name, new.barcode);
-END;
+${sqliteItemSearch}
 
 CREATE TABLE IF NOT EXISTS item_units (
     id TEXT PRIMARY KEY,
@@ -566,18 +548,32 @@ INSERT OR IGNORE INTO roles(id, name, permissions_json) VALUES
  * Initializes the database by executing the full 25-table schema,
  * setting WAL mode, enabling foreign keys, and configuring FTS5 triggers.
  */
-export async function initDatabase(clientToUse?: Client): Promise<void> {
-  const client = clientToUse || getDb();
+const postgresSchema = SCHEMA_SQL
+  .replace(sqliteItemSearch, `
+    CREATE INDEX idx_items_search_pg ON items USING GIN
+      (to_tsvector('simple', name || ' ' || generic_name || ' ' || barcode));
+  `)
+  .replace(/CREATE VIEW IF NOT EXISTS/g, 'CREATE VIEW')
+  .replace(/\bBLOB\b/g, 'BYTEA')
+  .replace(/\bINTEGER\b/g, 'BIGINT')
+  .replaceAll("datetime('now')", 'CURRENT_TIMESTAMP')
+  .replace(/INSERT OR IGNORE INTO ([\s\S]*?);/g, 'INSERT INTO $1 ON CONFLICT DO NOTHING;');
 
-  // Apply SQLite PRAGMAs (safely handled for both local SQLite and Turso HTTP)
-  try {
-    await client.execute('PRAGMA foreign_keys = ON;');
-    await client.execute('PRAGMA busy_timeout = 5000;');
-    await client.execute('PRAGMA journal_mode = WAL;');
-  } catch {
-    // Some remote drivers like Turso HTTP might reject or ignore journal_mode
+export async function initDatabase(clientToUse?: StoreDatabase): Promise<void> {
+  const client = clientToUse || getDb();
+  if (client instanceof PostgresDatabase) {
+    const instance = process.env.ERP_INSTANCE_ID;
+    if (!instance || !/^[a-z0-9][a-z0-9-]{2,62}$/.test(instance)) {
+      throw new Error('Set a unique ERP_INSTANCE_ID for the PostgreSQL workspace.');
+    }
+    await client.initialize(postgresSchema, instance);
+    return;
   }
 
-  // Execute full schema
-  await client.executeMultiple(SCHEMA_SQL);
+  const sqlite = client as Client;
+  await sqlite.execute('PRAGMA foreign_keys = ON;');
+  await sqlite.execute('PRAGMA busy_timeout = 5000;');
+  // In-memory fixture databases do not support WAL but safely return their current mode.
+  await sqlite.execute('PRAGMA journal_mode = WAL;');
+  await sqlite.executeMultiple(SCHEMA_SQL);
 }

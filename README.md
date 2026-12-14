@@ -41,4 +41,4 @@ The downloadable data and SQLite snapshot are local data files. They are exclude
 
 See [Client rollout and deployment](DEPLOYMENT.md) for separate client instances, named access, backup and restore, and the medicine catalog setup.
 
-For the access gateway, configure `ERP_USERNAME` and `ERP_PASSWORD` and sign in as owner to create staff logins. Hosted workspaces require a persistent, isolated database. See the Vercel section of the deployment guide.
+For the access gateway, configure `ERP_USERNAME` and `ERP_PASSWORD` and sign in as owner to create staff logins. Vercel uses a Supabase PostgreSQL transaction-pooler URI in `DATABASE_URL` and a unique `ERP_INSTANCE_ID`. Local and Compose installations can use SQLite. See the Vercel section of the deployment guide.

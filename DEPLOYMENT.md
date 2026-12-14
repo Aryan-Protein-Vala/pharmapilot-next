@@ -17,15 +17,15 @@ The workspace owner is configured through server secrets and creates, disables, 
 
 ### Data layout
 
-- **Store database** holds the store's items, batches, purchases, invoices and accounts on persistent local SSD. Run one app instance against the volume. SQLite serializes writers and supports an app server on the same machine as the database. [SQLite deployment guidance](https://www.sqlite.org/whentouse.html)
+- **Store database** holds the pharmacy’s items, batches, purchases, invoices and accounts. Hosted deployments use an isolated PostgreSQL database per pharmacy. The local or Compose setup can use SQLite on persistent local SSD.
 - **Reference catalog** holds the licensed medicine export in a separate indexed SQLite file. Build it from CSV, publish the file as one versioned snapshot, and let the server return up to 25 matches per page. Reference records do not create stock, invoices, rates or drug classifications. Review actual pack sizes, classifications and tax fields in the store's item master before dispensing.
-- **Expansion** begins with load tests against actual store traffic and data. For independent pharmacies, give each store its own database and access boundary, with a shared reference catalog if required. Evaluate managed PostgreSQL for centralized inventory, high write concurrency, multi-branch transactions, high availability or multiple app instances. That would be an explicit data and query migration.
+- **Expansion** begins with load tests against actual store traffic and data. For independent pharmacies, give each store its own database and access boundary, with a shared reference catalog if required. Multi-branch inventory and cross-store reporting would require their own design and a separate access model.
 
 The local public Indian Medicine Dataset snapshot contains 253,950 distinct reference records and occupies about 114 MiB. It is an indicative source for search and onboarding. Use a source approved for the store and verify product details against actual stock. Actual size depends on the source columns, record lengths and indexes. Size the deployment using the real export and allow enough space for the active catalog, an incoming replacement, and backups.
 
 ## Vercel deployment
 
-Create one Vercel project and one empty **libSQL-compatible Turso database** for each client. Connect each project to the same GitHub release branch. This app uses SQLite syntax, FTS5, and the libSQL client. Supabase Postgres is a separate backend and would need a migration.
+Create one Vercel project and one Supabase PostgreSQL project per client. Connect each Vercel project to the release branch. In Supabase, use **Connect → Transaction pooler** and copy the URI for port `6543`. Replace its password placeholder with the percent-encoded database password. Use a separate Supabase project for Preview if you need to sign in there. [Supabase connection modes](https://supabase.com/docs/guides/database/connecting-to-postgres)
 
 Set these in Vercel Project Settings → Environment Variables. Keep production values separate from Preview and use a separate empty database for staging.
 
@@ -34,16 +34,27 @@ Set these in Vercel Project Settings → Environment Variables. Keep production 
 | `ERP_USERNAME` | The owner’s user ID, at least three letters or digits, with `.`, `_`, and `-` also allowed |
 | `ERP_PASSWORD` | An owner password you choose, at least 24 characters |
 | `ERP_INSTANCE_ID` | A unique and permanent lowercase slug for this client |
-| `TURSO_DATABASE_URL` | The new client database’s libSQL connection URL |
-| `TURSO_AUTH_TOKEN` | A database-specific write token, entered as a sensitive environment variable |
+| `DATABASE_URL` | Supabase **transaction pooler** PostgreSQL URI, stored as sensitive |
+| `DATABASE_CA_CERT` | Optional CA certificate in PEM format if your PostgreSQL endpoint needs a custom trusted CA |
 | `ERP_ORIGIN` | Optional canonical HTTPS origin. Set it when the workspace should accept writes only on a specific domain. |
 | `ERP_UPI_VPA` | Optional store payment address, verified with the client |
+
+Example format using placeholders:
+
+```dotenv
+DATABASE_URL=postgresql://postgres.<project-ref>:<encoded-database-password>@<pooler-host>:6543/postgres?sslmode=verify-full
+ERP_INSTANCE_ID=pharmacy-one
+ERP_USERNAME=owner
+ERP_PASSWORD=<owner-password-you-choose>
+```
+
+The app connects directly to PostgreSQL and creates its tables in a private schema on first use. It uses its own owner and staff sessions. Supabase publishable, secret, and service-role API keys are unnecessary. Never place database passwords or secret keys in the repository. The application verifies TLS when connecting to a remote database.
 
 Redeploy after configuring the environment. When signed in as owner, open **Staff access** to issue and revoke staff logins. Changing the owner password in Vercel and redeploying invalidates owner sessions created with the previous password. There is no public registration. Staff password resets and access changes end existing sessions for that account. Configure provider-side MFA for remote access before onboarding live staff if required.
 
 The Vercel build downloads a pinned public medicine reference release and generates the read-only SQLite search index on the build machine. Only the catalog API function includes that file. A browser downloads a page of results at a time. The GitHub medicine repository is a build source. Neither staff browsers nor client laptops need the source CSV or the SQLite index.
 
-Vercel requires a fresh database for an unbound workspace. An existing instance must retain its original deployment ID on the same database during updates. Keep other projects and Preview from using the production database credentials. Use managed database backups, and test an isolated restore before live migration. [Vercel Git deployments](https://vercel.com/docs/git) · [Turso Cloud quickstart](https://docs.turso.tech/quickstart)
+A new Supabase workspace starts clean. Existing operational records from another database need a separate export and migration. Keep the same deployment ID when updating or restoring the same workspace. Use managed database backups for Supabase, and test an isolated restore before going live. The SQLite backup procedure below applies to self-hosted SQLite instances. [Vercel Git deployments](https://vercel.com/docs/git) · [Supabase database backups](https://supabase.com/docs/guides/platform/backups)
 
 ## First-store deployment
 
