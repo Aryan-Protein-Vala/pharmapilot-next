@@ -640,7 +640,7 @@ export default function AccountsPage() {
               />
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               <button
                 onClick={() => setKhataFilter("dues")}
                 className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
@@ -685,7 +685,7 @@ export default function AccountsPage() {
               <button
                 type="button"
                 onClick={() => setShowAddCustomerModal(true)}
-                className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold rounded-md bg-teal-600 hover:bg-teal-700 text-white shadow-xs transition-colors shrink-0 ml-2"
+                className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold rounded-md bg-teal-600 hover:bg-teal-700 text-white shadow-xs transition-colors shrink-0"
               >
                 <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
                 <span>+ Add Customer</span>
@@ -694,7 +694,7 @@ export default function AccountsPage() {
           </div>
 
           {/* Customers Table */}
-          <div className="rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-hidden">
+          <div className="rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-x-auto">
             <div className="px-4 py-2.5 border-b border-slate-200 dark:border-navy-700 bg-slate-50/50 dark:bg-navy-900/30 flex items-center justify-between">
               <span className="text-xs font-semibold text-navy-900 dark:text-slate-100">
                 Customer Udhar Ledger ({filteredKhataCustomers.length})
@@ -1073,7 +1073,7 @@ export default function AccountsPage() {
           </div>
 
           {/* Past Closing History Log */}
-          <div className="rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-hidden">
+          <div className="rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-x-auto">
             <div className="px-4 py-2.5 border-b border-slate-200 dark:border-navy-700 bg-slate-50/50 dark:bg-navy-900/30 flex items-center justify-between">
               <span className="text-xs font-semibold text-navy-900 dark:text-slate-100">
                 Recent Daily Galla Closings Log
@@ -1193,7 +1193,7 @@ export default function AccountsPage() {
             </div>
           </div>
 
-          <div className="rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-hidden">
+          <div className="rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-x-auto">
             <div className="px-4 py-2.5 border-b border-slate-200 dark:border-navy-700 bg-slate-50/50 dark:bg-navy-900/30 flex items-center justify-between">
               <span className="text-xs font-semibold text-navy-900 dark:text-slate-100">
                 Party Balances (Receivables & Payables)
@@ -1308,7 +1308,7 @@ export default function AccountsPage() {
             </div>
           </div>
 
-          <div className="rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-hidden">
+          <div className="rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-x-auto">
             <div className="px-4 py-2.5 border-b border-slate-200 dark:border-navy-700 bg-slate-50/50 dark:bg-navy-900/30">
               <span className="text-xs font-semibold text-navy-900 dark:text-slate-100">
                 Credit Ageing Invoices ({data?.ageingBuckets.invoices.length ?? 0})
@@ -1382,7 +1382,7 @@ export default function AccountsPage() {
             </select>
           </div>
 
-          <div className="rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-hidden">
+          <div className="rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-x-auto">
             <div className="px-4 py-2.5 border-b border-slate-200 dark:border-navy-700 bg-slate-50/50 dark:bg-navy-900/30 flex items-center justify-between">
               <span className="text-xs font-semibold text-navy-900 dark:text-slate-100">
                 Ledger Entries ({ledgerRows.length})
@@ -1511,7 +1511,7 @@ export default function AccountsPage() {
             </form>
           </div>
 
-          <div className="rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-hidden">
+          <div className="rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-x-auto">
             <div className="px-4 py-2.5 border-b border-slate-200 dark:border-navy-700 bg-slate-50/50 dark:bg-navy-900/30">
               <span className="text-xs font-semibold text-navy-900 dark:text-slate-100">
                 Recent Expenses Ledger

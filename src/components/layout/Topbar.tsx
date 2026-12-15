@@ -6,7 +6,7 @@ import {
   Sun,
   Moon,
   Clock,
-  PanelLeft,
+  Menu,
   Settings,
   LogOut,
 } from "lucide-react";
@@ -17,6 +17,7 @@ interface TopbarProps {
   role?: "admin" | "staff" | "local";
   onToggleSidebar?: () => void;
   isSidebarExpanded?: boolean;
+  menuButton?: React.Ref<HTMLButtonElement>;
 }
 
 export function Topbar({
@@ -24,6 +25,7 @@ export function Topbar({
   role,
   onToggleSidebar,
   isSidebarExpanded = false,
+  menuButton,
 }: TopbarProps) {
   const [mounted, setMounted] = useState(false);
   const [currentTime, setCurrentTime] = useState<string>("");
@@ -107,17 +109,18 @@ export function Topbar({
       <div className="flex min-w-0 items-center gap-2 sm:gap-3">
         {onToggleSidebar && (
           <button
+            type="button"
+            ref={menuButton}
             onClick={onToggleSidebar}
             className={cn(
-              "p-1.5 rounded-lg text-slate-500 hover:text-navy-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-navy-800 transition-colors focus:outline-none shrink-0",
+              "navigation-drawer-control grid h-[44px] w-[44px] shrink-0 place-items-center rounded-lg text-slate-500 hover:text-navy-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-navy-800 transition-colors focus-visible:outline focus-visible:outline-teal-600",
               isSidebarExpanded && "text-teal-600 dark:text-teal-400 bg-teal-50 dark:bg-teal-950/40"
             )}
             aria-controls="workspace-navigation"
             aria-expanded={isSidebarExpanded}
-            title={isSidebarExpanded ? "Collapse navigation" : "Expand navigation"}
-            aria-label={isSidebarExpanded ? "Collapse Navigation Rail" : "Expand Navigation Rail"}
+            aria-label="Open navigation menu"
           >
-            <PanelLeft className="w-5 h-5 stroke-[2]" />
+            <Menu className="w-5 h-5 stroke-[2]" aria-hidden="true" />
           </button>
         )}
         <div className="flex min-w-0 flex-col">
@@ -126,14 +129,14 @@ export function Topbar({
               {storeName || "PharmaPilot"}
             </h1>
           </div>
-          <span className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+          <span className="truncate text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
             Pharmacy workspace
           </span>
         </div>
       </div>
 
       {/* Right Side: Local DB Status, Live System Clock, Settings Link, Dark/Light Mode Toggle */}
-      <div className="flex items-center gap-2.5">
+      <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
         {/* Live System Clock */}
         <div className="hidden sm:flex items-center gap-2 px-2.5 py-1 rounded-md bg-slate-50 dark:bg-navy-800 border border-slate-200 dark:border-navy-700 text-navy-900 dark:text-slate-200 text-xs font-medium">
           <Clock className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 stroke-[2]" />

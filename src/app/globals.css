@@ -221,7 +221,7 @@ input[type="number"],
 
 /* ============================================================================
    CORE SHELL LAYOUT STYLING
-   Left-Side Auto-folding Navigation Rail (68px idle -> 240px hover/pin)
+   Navigation rail and touch drawer
    ============================================================================ */
 .app-shell {
   display: flex;
@@ -232,59 +232,47 @@ input[type="number"],
   position: relative;
 }
 
-/* Idle collapsed left rail padding on main workspace when pinned */
-.app-shell.rail-pinned {
-  padding-left: var(--rail-collapsed);
-}
-
-@media (min-width: 1024px) {
-  .app-shell.rail-pinned { padding-left: var(--rail-expanded); }
-}
-
-.app-shell:not(.rail-pinned) {
-  padding-left: var(--rail-collapsed);
-}
-
 .page-workspace {
   flex: 1;
   display: flex;
   flex-direction: column;
   min-width: 0;
-  height: 100dvh;
-  overflow-y: auto;
-  overflow-x: hidden;
+  height: 100%;
+  overflow: hidden;
   position: relative;
 }
 
-/* Left Navigation Rail Container */
 .left-nav-rail {
   position: fixed;
-  top: 0;
-  left: 0;
-  bottom: 0;
-  width: var(--rail-collapsed);
-  background-color: var(--bg-surface);
-  border-right: 1px solid var(--border-subtle);
+  inset: 0 auto 0 0;
+  width: min(19rem, calc(100% - 3rem));
+  background-color: #142335;
+  border-right: 1px solid #23354b;
+  color: #f8fafc;
   display: flex;
   flex-direction: column;
   z-index: 50;
-  transition: width 220ms var(--spring), box-shadow 220ms var(--spring);
   overflow: hidden;
-  user-select: none;
+  visibility: hidden;
+  transform: translateX(-100%);
+  transition: transform 240ms var(--spring), visibility 0s 240ms;
 }
 
-.left-nav-rail.expanded,
-.left-nav-rail.pinned,
-.left-nav-rail[data-expanded="true"] {
-  width: var(--rail-expanded) !important;
-  min-width: var(--rail-expanded) !important;
+.left-nav-rail[data-drawer-open="true"] {
+  visibility: visible;
+  transform: translateX(0);
+  transition-delay: 0s;
   box-shadow: var(--shadow-overlay);
 }
 
-.workspace-rail {
-  background: #142335;
-  border-color: #23354b;
-  color: #f8fafc;
+.workspace-rail-header {
+  height: var(--topbar-h);
+  padding-right: 6px;
+  border-bottom: 1px solid #ffffff19;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
 }
 
 .workspace-brand, .workspace-nav-link {
@@ -294,14 +282,13 @@ input[type="number"],
 }
 
 .workspace-brand {
-  height: var(--topbar-h);
+  height: 100%;
   padding: 0 12px;
-  border-bottom: 1px solid #ffffff19;
   flex-shrink: 0;
 }
 
 .workspace-nav-link {
-  min-height: 40px;
+  min-height: 44px;
   padding: 0 11px;
   color: #cbd5e1;
   font-size: 13px;
@@ -309,7 +296,43 @@ input[type="number"],
 
 .workspace-nav-link:hover { background: #ffffff12; color: white; }
 .workspace-nav-link[aria-current="page"] { background: #19494d; color: #d4fff8; }
-.workspace-rail[data-expanded="false"] .rail-label { display: none; }
+
+@media (min-width: 1024px) and (hover: hover) and (pointer: fine) {
+  .app-shell { padding-left: var(--rail-collapsed); }
+  .left-nav-rail, .left-nav-rail[data-drawer-open="true"] {
+    width: var(--rail-collapsed);
+    visibility: visible;
+    transform: none;
+    box-shadow: none;
+    transition: width 240ms var(--spring), box-shadow 240ms var(--spring);
+  }
+  .left-nav-rail:is(:hover, :has(:focus-visible)) {
+    width: var(--rail-expanded);
+    box-shadow: var(--shadow-overlay);
+  }
+  .workspace-rail nav { width: var(--rail-expanded); }
+  .workspace-nav-link { min-height: 40px; }
+  .workspace-rail .rail-label {
+    opacity: 0;
+    transform: translateX(-4px);
+    transition: opacity 140ms ease, transform 200ms var(--spring);
+  }
+  .workspace-rail:is(:hover, :has(:focus-visible)) .rail-label {
+    opacity: 1;
+    transform: translateX(0);
+    transition-delay: 35ms;
+  }
+  .navigation-drawer-control, .navigation-backdrop { display: none; }
+}
+
+@media (max-width: 639px) {
+  #workspace-main :is(input, select, textarea),
+  form:has(input[type="password"]) :is(input, select, textarea) { font-size: 16px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .left-nav-rail, .left-nav-rail[data-drawer-open="true"], .workspace-rail .rail-label { transition: none; }
+}
 
 /* Topbar */
 .app-topbar {
@@ -334,6 +357,10 @@ input[type="number"],
   flex-direction: column;
   gap: 10px;
   pointer-events: none;
+}
+
+@media (max-width: 639px) {
+  .toast-container { left: 12px; right: 12px; bottom: 12px; }
 }
 
 .toast-container > * {

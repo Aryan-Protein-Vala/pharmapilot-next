@@ -1,6 +1,6 @@
 "use client";
 
-import React, { createContext, useContext, useEffect, useState } from "react";
+import React, { createContext, useContext, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { hasStoreIdentity, type StoreProfile } from "@/lib/store-profile";
@@ -8,7 +8,7 @@ import { Sidebar } from "./Sidebar";
 import { Topbar } from "./Topbar";
 import { ToastProvider, ToastContainer } from "@/components/ui/Toast";
 
-const desktop = "(min-width: 1024px)";
+const hoverNavigation = "(min-width: 1024px) and (hover: hover) and (pointer: fine)";
 
 const StoreContext = createContext<StoreProfile | null | undefined>(undefined);
 
@@ -21,15 +21,23 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const standalone = pathname === '/login' || pathname === '/platform';
   const [profile, setProfile] = useState<StoreProfile | null>();
   const [role, setRole] = useState<"admin" | "staff" | "local">();
-  const [expanded, setExpanded] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const activePath = useRef(pathname);
 
   useEffect(() => {
-    const screen = window.matchMedia(desktop);
-    const sync = () => setExpanded(screen.matches && localStorage.getItem("pharmapilot_rail_pinned") !== "false");
-    sync();
-    screen.addEventListener("change", sync);
-    return () => screen.removeEventListener("change", sync);
+    const screen = window.matchMedia(hoverNavigation);
+    const closeForDesktop = () => { if (screen.matches) setDrawerOpen(false); };
+    screen.addEventListener("change", closeForDesktop);
+    return () => screen.removeEventListener("change", closeForDesktop);
   }, []);
+
+  useEffect(() => {
+    if (activePath.current !== pathname) {
+      setDrawerOpen(false);
+      activePath.current = pathname;
+    }
+  }, [pathname]);
 
   useEffect(() => {
     if (standalone) return;
@@ -66,14 +74,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     };
   }, [pathname, standalone]);
 
-  function toggleNavigation() {
-    const next = !expanded;
-    setExpanded(next);
-    if (window.matchMedia(desktop).matches) localStorage.setItem("pharmapilot_rail_pinned", String(next));
-  }
-
-  function closeMobileNavigation() {
-    if (!window.matchMedia(desktop).matches) setExpanded(false);
+  function closeDrawer() {
+    if (!drawerOpen) return;
+    setDrawerOpen(false);
+    requestAnimationFrame(() => menuButton.current?.focus());
   }
 
   if (standalone) return children;
@@ -81,12 +85,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   return (
     <ToastProvider>
       <StoreContext.Provider value={profile}>
-      <div className={`app-shell ${expanded ? "rail-pinned" : ""}`}>
-        <a href="#workspace-main" className="sr-only focus:not-sr-only focus:absolute focus:left-3 focus:top-2 focus:z-[70] focus:rounded-md focus:bg-white focus:p-2 focus:text-slate-900">Skip to workspace</a>
-        <Sidebar role={role} expanded={expanded} onNavigate={closeMobileNavigation} />
-        {expanded && <button type="button" aria-label="Close navigation" className="fixed inset-0 z-40 bg-slate-950/50 lg:hidden" onClick={closeMobileNavigation} />}
-        <div className="page-workspace">
-          <Topbar role={role} storeName={profile?.name} onToggleSidebar={toggleNavigation} isSidebarExpanded={expanded} />
+      <div className="app-shell">
+        <Sidebar role={role} drawerOpen={drawerOpen} onClose={closeDrawer} />
+        {drawerOpen && <div aria-hidden="true" className="navigation-backdrop fixed inset-0 z-40 bg-slate-950/50" onClick={closeDrawer} />}
+        <div className="page-workspace" inert={drawerOpen}>
+          <a href="#workspace-main" className="sr-only focus:not-sr-only focus:absolute focus:left-3 focus:top-2 focus:z-[70] focus:rounded-md focus:bg-white focus:p-2 focus:text-slate-900">Skip to workspace</a>
+          <Topbar role={role} storeName={profile?.name} menuButton={menuButton} onToggleSidebar={() => setDrawerOpen(true)} isSidebarExpanded={drawerOpen} />
           <main id="workspace-main" className="flex-1 overflow-y-auto p-3 sm:p-5 lg:p-7">
             {pathname !== "/settings" && role !== "staff" && profile && !hasStoreIdentity(profile) && (
               <aside className="mx-auto mb-4 flex max-w-7xl flex-wrap items-center justify-between gap-3 rounded-xl border border-teal-200 bg-teal-50 p-3 text-sm text-teal-900 dark:border-teal-800 dark:bg-teal-950 dark:text-teal-100">

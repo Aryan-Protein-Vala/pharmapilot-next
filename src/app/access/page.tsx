@@ -67,7 +67,7 @@ export default function AccessPage() {
       </header>
       {error && <p role="alert" className="rounded-lg bg-rose-50 p-3 text-sm text-rose-800">{error}</p>}
       {status && <p role="status" className="rounded-lg bg-teal-50 p-3 text-sm text-teal-900">{status}</p>}
-      <form onSubmit={create} className="grid gap-4 rounded-xl border border-slate-200 bg-white p-5 dark:border-navy-700 dark:bg-navy-800">
+      <form method="post" onSubmit={create} className="grid gap-4 rounded-xl border border-slate-200 bg-white p-5 dark:border-navy-700 dark:bg-navy-800">
         <h2 className="font-semibold">Create staff account</h2>
         <div className="grid gap-4 sm:grid-cols-3">
           <label className="text-sm font-semibold">Name
@@ -102,7 +102,7 @@ export default function AccessPage() {
                 </button>
               </div>
             </div>
-            {resetId === account.id && <form className="mt-4 flex flex-wrap items-end gap-2" onSubmit={reset}>
+            {resetId === account.id && <form method="post" className="mt-4 flex flex-wrap items-end gap-2" onSubmit={reset}>
               <label className="text-sm font-semibold">New password for {account.name}
                 <input name="password" type="password" required minLength={14} maxLength={256} autoComplete="new-password" className={field} />
               </label>

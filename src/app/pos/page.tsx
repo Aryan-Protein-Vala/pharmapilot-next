@@ -543,13 +543,13 @@ export default function PosBillingPage() {
   };
 
   return (
-    <div className="lg:h-[calc(100dvh-106px)] flex flex-col gap-3 pb-2 select-none">
+    <div className="mx-auto flex w-full max-w-[120rem] flex-col gap-3 pb-2 select-none xl:h-[calc(100dvh-112px)]">
       {/* Top Counter Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm shrink-0">
-        <div className="flex flex-wrap items-center gap-2 flex-1">
+        <div className="flex min-w-0 flex-1 basis-full flex-wrap items-center gap-2 xl:basis-auto">
           {/* Customer Picker with Quick + Button */}
-          <div className="flex items-center gap-1 min-w-[210px] flex-1 max-w-[270px]">
-            <div className="relative flex-1">
+          <div className="flex min-w-0 flex-1 basis-full items-center gap-1 sm:basis-52 xl:max-w-[270px]">
+            <div className="relative min-w-0 flex-1">
               <select
                 value={customerId}
                 onChange={(e) => {
@@ -588,7 +588,7 @@ export default function PosBillingPage() {
             placeholder="Patient Name"
             value={patientName}
             onChange={(e) => setPatientName(e.target.value)}
-            className={`h-8 px-2.5 text-xs rounded-md border bg-slate-50 dark:bg-navy-900 text-slate-900 dark:text-slate-100 min-w-[140px] focus:outline-none ${
+            className={`h-8 w-full min-w-0 px-2.5 text-xs rounded-md border bg-slate-50 dark:bg-navy-900 text-slate-900 dark:text-slate-100 focus:outline-none sm:w-auto ${
               hasRestrictedSchedule && !patientName.trim()
                 ? "border-rose-400 focus:border-rose-500"
                 : "border-slate-200 dark:border-navy-700 focus:border-teal-500"
@@ -596,8 +596,8 @@ export default function PosBillingPage() {
           />
 
           {/* Prescribing Doctor with Quick + Button */}
-          <div className="flex items-center gap-1 min-w-[210px] flex-1 max-w-[270px]">
-            <div className="relative flex-1">
+          <div className="flex min-w-0 flex-1 basis-full items-center gap-1 sm:basis-52 xl:max-w-[270px]">
+            <div className="relative min-w-0 flex-1">
               <select
                 value={doctorId}
                 onChange={(e) => setDoctorId(e.target.value)}
@@ -641,7 +641,7 @@ export default function PosBillingPage() {
         </div>
 
         {/* Counter Utilities: Hold / Recall / Sales Return */}
-        <div className="flex items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <button
             onClick={() => setShowReturnModal(true)}
             title="Customer Sales Return & Credit Note (Grahak Wapsi)"
@@ -673,9 +673,9 @@ export default function PosBillingPage() {
       </div>
 
       {/* Main Split-Pane Workspace: Left 60% Cart, Right 40% Search & Batch/Salt Card */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 flex-1 min-h-0">
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-3 flex-1 min-h-0">
         {/* Left 60% (7 cols): Running Cart Table & Checkout Summary */}
-        <div className="lg:col-span-7 min-w-0 flex flex-col rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-hidden">
+        <div className="xl:col-span-7 min-w-0 flex flex-col rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-hidden">
           {/* Cart Header */}
           <div className="px-4 py-2.5 border-b border-slate-200 dark:border-navy-700 flex items-center justify-between bg-slate-50/50 dark:bg-navy-900/30">
             <div className="flex items-center gap-2">
@@ -693,7 +693,7 @@ export default function PosBillingPage() {
           </div>
 
           {/* Cart Table */}
-          <div className="max-h-96 flex-1 overflow-auto lg:max-h-none">
+          <div className="max-h-96 flex-1 overflow-auto xl:max-h-none">
             {computedLines.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center text-center p-8 text-slate-400">
                 <ShoppingCart className="w-10 h-10 stroke-[1.5] text-slate-300 dark:text-slate-600 mb-2" />
@@ -701,7 +701,7 @@ export default function PosBillingPage() {
                   Cart is currently empty
                 </p>
                 <p className="text-[11px] text-slate-400 mt-1 max-w-xs">
-                  Scan barcode with wedge scanner or select medicine from search panel on right.
+                  Scan a barcode or select a medicine from the search panel.
                 </p>
               </div>
             ) : (
@@ -881,7 +881,7 @@ export default function PosBillingPage() {
         </div>
 
         {/* Right 40% (5 cols): Medicine Search & Live Batch Card */}
-        <div className="lg:col-span-5 flex flex-col gap-3 min-h-0">
+        <div className="order-first flex min-h-0 min-w-0 flex-col gap-3 xl:order-none xl:col-span-5">
           {/* Prominent Search Bar */}
           <div className="p-3 rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm shrink-0">
             <div className="relative">
@@ -921,7 +921,7 @@ export default function PosBillingPage() {
               <span className="text-[10px] text-slate-400 font-mono">FEFO Prioritized</span>
             </div>
 
-            <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-navy-700">
+            <div className="max-h-64 flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-navy-700 xl:max-h-none">
               {searchResults.length === 0 && (
                 <p role="status" className="p-4 text-sm text-slate-500">
                   {loading || isSearching ? "Searching store stock…" :

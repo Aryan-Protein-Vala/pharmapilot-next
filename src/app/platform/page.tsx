@@ -112,7 +112,7 @@ export default function PlatformPage() {
         {error && <p role="alert" className="rounded-lg bg-rose-50 p-3 text-sm text-rose-800">{error}</p>}
         {notice && <p role="status" className="rounded-lg bg-teal-50 p-3 text-sm text-teal-900">{notice}</p>}
         <div className="grid items-start gap-5 md:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)]">
-          <form onSubmit={create} className="space-y-4 rounded-xl border border-slate-200 bg-white p-5">
+          <form method="post" onSubmit={create} className="space-y-4 rounded-xl border border-slate-200 bg-white p-5">
             <h2 className="text-lg font-semibold">Add pharmacy</h2>
             <label className="block text-sm font-semibold">Pharmacy name<input className={input} name="name" required maxLength={120} /></label>
             <label className="block text-sm font-semibold">Workspace code<input className={input} name="code" required minLength={3} maxLength={40} pattern="[a-z0-9][a-z0-9\-]{2,39}" autoCapitalize="none" />
@@ -164,7 +164,7 @@ export default function PlatformPage() {
           <h3 className="font-semibold">Workspace accounts</h3>
           {!accounts && !error && <p className="text-sm text-slate-600">Loading accounts…</p>}
           {accounts?.length === 0 && <p className="text-sm text-slate-600">No accounts yet.</p>}
-          {accounts && !accounts.some((account) => account.role === 'admin') && <form className="flex flex-wrap items-end gap-2 rounded-lg border border-slate-200 p-3" onSubmit={(event) => {
+          {accounts && !accounts.some((account) => account.role === 'admin') && <form method="post" className="flex flex-wrap items-end gap-2 rounded-lg border border-slate-200 p-3" onSubmit={(event) => {
             event.preventDefault();
             const form = event.currentTarget;
             void update('POST', { ...Object.fromEntries(new FormData(form)), pharmacyId: selected.id }, 'Replacement owner created.').then((saved) => { if (saved) form.reset(); });
@@ -191,7 +191,7 @@ export default function PlatformPage() {
                   }}>Remove account</button>
                 </div>
               </div>
-              {resetId === account.id && <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => {
+              {resetId === account.id && <form method="post" className="flex flex-wrap items-end gap-2" onSubmit={(event) => {
                 event.preventDefault();
                 const password = new FormData(event.currentTarget).get('password');
                 void update('PATCH', { pharmacyId: selected.id, account: { id: account.id, password } }, 'Password reset and existing sessions ended.').then((saved) => { if (saved) setResetId(''); });

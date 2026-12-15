@@ -737,7 +737,7 @@ export default function PurchasesPage() {
           </div>
 
           {/* Purchase Inward Table */}
-          <div className="rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-hidden">
+          <div className="rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-x-auto">
             <div className="px-4 py-2.5 border-b border-slate-200 dark:border-navy-700 bg-slate-50/50 dark:bg-navy-900/30 flex items-center justify-between">
               <span className="text-xs font-semibold text-navy-900 dark:text-slate-100">
                 Inward Batch Line Items ({lines.length})
@@ -902,7 +902,7 @@ export default function PurchasesPage() {
           </div>
 
           {/* Recent Inwards Log */}
-          <div className="rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-hidden">
+          <div className="rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-x-auto">
             <div className="px-4 py-2.5 border-b border-slate-200 dark:border-navy-700 bg-slate-50/50 dark:bg-navy-900/30 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Receipt className="w-4 h-4 text-teal-600 stroke-[2]" />
@@ -1119,7 +1119,7 @@ export default function PurchasesPage() {
             </div>
 
             {/* Return Lines Table */}
-            <div className="border border-slate-200 dark:border-navy-700 rounded-lg overflow-hidden">
+            <div className="border border-slate-200 dark:border-navy-700 rounded-lg overflow-x-auto">
               <div className="px-4 py-2 border-b border-slate-200 dark:border-navy-700 bg-slate-50/50 dark:bg-navy-900/30 flex items-center justify-between text-xs">
                 <span className="font-semibold text-navy-900 dark:text-slate-100">
                   Batches to Return ({returnLines.length})
@@ -1197,7 +1197,7 @@ export default function PurchasesPage() {
           </div>
 
           {/* Past Purchase Returns Registry */}
-          <div className="rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-hidden">
+          <div className="rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-x-auto">
             <div className="px-4 py-2.5 border-b border-slate-200 dark:border-navy-700 bg-slate-50/50 dark:bg-navy-900/30 flex items-center justify-between">
               <span className="text-xs font-semibold text-navy-900 dark:text-slate-100">
                 Purchase Returns & Debit Notes Issued ({returnsList.length})

@@ -2,8 +2,9 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { useEffect, useRef } from "react";
 import {
-  Activity, BookOpen, FileCheck, FileSpreadsheet, LayoutDashboard, LibraryBig, Package, Receipt, Settings, Truck, UploadCloud, Users,
+  Activity, BookOpen, FileCheck, FileSpreadsheet, LayoutDashboard, LibraryBig, Package, Receipt, Settings, Truck, UploadCloud, Users, X,
 } from "lucide-react";
 
 const groups = [
@@ -35,17 +36,24 @@ const groups = [
   },
 ];
 
-export function Sidebar({ role, expanded, onNavigate }: { role?: "admin" | "staff" | "local"; expanded: boolean; onNavigate: () => void }) {
+export function Sidebar({ role, drawerOpen, onClose }: { role?: "admin" | "staff" | "local"; drawerOpen: boolean; onClose: () => void }) {
   const pathname = usePathname();
+  const close = useRef<HTMLButtonElement>(null);
+  useEffect(() => { if (drawerOpen) close.current?.focus(); }, [drawerOpen]);
 
   return (
-    <aside id="workspace-navigation" className="left-nav-rail workspace-rail" data-expanded={expanded}>
-      <Link href={role === "staff" ? "/pos" : "/"} onClick={onNavigate} aria-label="PharmaPilot home" className="workspace-brand">
-        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-teal-600 text-white">
-          <Activity aria-hidden="true" size={18} />
-        </span>
-        <span className="rail-label whitespace-nowrap font-semibold tracking-tight">PharmaPilot</span>
-      </Link>
+    <aside id="workspace-navigation" className="left-nav-rail workspace-rail" data-drawer-open={drawerOpen}
+      role={drawerOpen ? "dialog" : undefined} aria-modal={drawerOpen || undefined} aria-label={drawerOpen ? "Workspace menu" : undefined}
+      onKeyDown={(event) => { if (event.key === "Escape" && drawerOpen) onClose(); }}>
+      <div className="workspace-rail-header">
+        <Link href={role === "staff" ? "/pos" : "/"} onClick={onClose} aria-label="PharmaPilot home" className="workspace-brand">
+          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-teal-600 text-white">
+            <Activity aria-hidden="true" size={18} />
+          </span>
+          <span className="rail-label whitespace-nowrap font-semibold tracking-tight">PharmaPilot</span>
+        </Link>
+        <button type="button" ref={close} onClick={onClose} className="navigation-drawer-control grid h-[44px] w-[44px] shrink-0 place-items-center rounded-lg text-slate-200 hover:bg-white/10 focus-visible:outline focus-visible:outline-teal-300" aria-label="Close navigation menu"><X size={20} aria-hidden="true" /></button>
+      </div>
       <nav aria-label="Main navigation" className="min-h-0 flex-1 space-y-4 overflow-y-auto px-2 py-4">
         {groups.filter((group) => group.label === "Store" || role === "admin" || role === "local").map((group) => (
           <div key={group.label} className="space-y-1">
@@ -53,7 +61,7 @@ export function Sidebar({ role, expanded, onNavigate }: { role?: "admin" | "staf
             {group.items.filter((item) => (role !== "staff" || item.href !== "/") && (item.href !== "/access" || role === "admin")).map(({ label, href, icon: Icon }) => {
               const active = pathname === href || (href === "/" && pathname === "/dashboard");
               return (
-                <Link key={href} href={href} onClick={onNavigate} title={label} aria-label={label}
+                <Link key={href} href={href} onClick={onClose} title={label} aria-label={label}
                   aria-current={active ? "page" : undefined}
                   className="workspace-nav-link rounded-lg font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-300">
                   <Icon size={18} aria-hidden="true" className="shrink-0" />
