@@ -196,9 +196,9 @@ export default function AccountsPage() {
         if (!selectedPartyId && json.selectedPartyId) {
           setSelectedPartyId(json.selectedPartyId);
         }
-      }
-    } catch (err) {
-      console.error("Failed to load accounts", err);
+      } else throw new Error();
+    } catch {
+      error("Could not load accounts", "Check your connection and retry.");
     } finally {
       setLoading(false);
     }
@@ -218,9 +218,9 @@ export default function AccountsPage() {
         } else if (!activeKhataCustomerId && json.selectedCustomer) {
           setActiveKhataCustomerId(json.selectedCustomer.id);
         }
-      }
-    } catch (err) {
-      console.error("Failed to load khata data", err);
+      } else throw new Error();
+    } catch {
+      error("Could not load khata data", "Check your connection and retry.");
     } finally {
       setKhataLoading(false);
     }
@@ -242,9 +242,9 @@ export default function AccountsPage() {
           setPhysicalCashRupees("");
           setClosingNotes("");
         }
-      }
-    } catch (err) {
-      console.error("Failed to load closing data", err);
+      } else throw new Error();
+    } catch {
+      error("Could not load closing data", "Check your connection and retry.");
     } finally {
       setClosingLoading(false);
     }
@@ -417,7 +417,7 @@ export default function AccountsPage() {
   const filteredKhataCustomers = (khataData?.customers || []).filter((c) => {
     const q = khataSearch.toLowerCase().trim();
     const matchesSearch =
-      !q || c.name.toLowerCase().includes(q) || c.phone.replace(/\D/g, "").includes(q);
+      !q || c.name.toLowerCase().includes(q) || (c.phone || "").replace(/\D/g, "").includes(q);
     if (!matchesSearch) return false;
 
     if (khataFilter === "dues") return c.balancePaise > 0 && c.nature === "dr";
@@ -1551,7 +1551,7 @@ export default function AccountsPage() {
       )}
 
       {/* ==================================================================== */}
-      {/* MODAL 1: RECORD CUSTOMER PAYMENT ("Sharma ji paid ₹500")              */}
+      {/* MODAL 1: RECORD CUSTOMER PAYMENT              */}
       {/* ==================================================================== */}
       {paymentCustomer && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs">
@@ -1732,7 +1732,7 @@ export default function AccountsPage() {
       {/* ==================================================================== */}
       {showReceiptModal && receiptData && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-sm rounded-xl bg-white p-5 shadow-2xl border border-slate-200 text-slate-900 font-sans">
+          <div className="print-document w-full max-w-sm rounded-xl bg-white p-5 shadow-2xl border border-slate-200 text-slate-900 font-sans">
             <div className="text-center pb-3 border-b border-dashed border-slate-300">
               <h3 className="text-sm font-bold tracking-tight uppercase">{store?.name || "PharmaPilot"}</h3>
               <p className="text-[10px] text-slate-500">{store?.gstin ? `GSTIN: ${store.gstin}` : store?.address}</p>
@@ -1803,7 +1803,7 @@ export default function AccountsPage() {
       {/* ==================================================================== */}
       {closingPrintRecord && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-lg rounded-xl bg-white p-6 shadow-2xl border border-slate-200 text-slate-900 font-sans">
+          <div className="print-document w-full max-w-lg rounded-xl bg-white p-6 shadow-2xl border border-slate-200 text-slate-900 font-sans">
             <div className="flex justify-between items-start pb-3 border-b border-slate-200">
               <div>
                 <h3 className="text-base font-bold tracking-tight uppercase">

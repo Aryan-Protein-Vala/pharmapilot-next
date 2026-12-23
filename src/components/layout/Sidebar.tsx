@@ -46,7 +46,7 @@ export function Sidebar({ role, drawerOpen, onClose }: { role?: "admin" | "staff
       role={drawerOpen ? "dialog" : undefined} aria-modal={drawerOpen || undefined} aria-label={drawerOpen ? "Workspace menu" : undefined}
       onKeyDown={(event) => { if (event.key === "Escape" && drawerOpen) onClose(); }}>
       <div className="workspace-rail-header">
-        <Link href={role === "staff" ? "/pos" : "/"} onClick={onClose} aria-label="PharmaPilot home" className="workspace-brand">
+        <Link prefetch={false} href={role === "staff" ? "/pos" : "/"} onClick={onClose} aria-label="PharmaPilot home" className="workspace-brand">
           <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-teal-600 text-white">
             <Activity aria-hidden="true" size={18} />
           </span>
@@ -61,7 +61,7 @@ export function Sidebar({ role, drawerOpen, onClose }: { role?: "admin" | "staff
             {group.items.filter((item) => (role !== "staff" || item.href !== "/") && (item.href !== "/access" || role === "admin")).map(({ label, href, icon: Icon }) => {
               const active = pathname === href || (href === "/" && pathname === "/dashboard");
               return (
-                <Link key={href} href={href} onClick={onClose} title={label} aria-label={label}
+                <Link prefetch={false} key={href} href={href} onClick={onClose} title={label} aria-label={label}
                   aria-current={active ? "page" : undefined}
                   className="workspace-nav-link rounded-lg font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-300">
                   <Icon size={18} aria-hidden="true" className="shrink-0" />

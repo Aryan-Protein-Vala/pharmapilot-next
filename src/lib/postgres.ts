@@ -121,8 +121,7 @@ export class PostgresDatabase implements StoreDatabase {
     const client = await this.connect();
     let releaseError: Error | undefined;
     try {
-      await client.query('BEGIN');
-      if (schema) await client.query(this.setSchema);
+      await client.query(schema ? `BEGIN; ${this.setSchema}` : 'BEGIN');
       if (writer) await this.lock(client);
       const result = await work(client);
       await client.query('COMMIT');
@@ -157,8 +156,7 @@ export class PostgresDatabase implements StoreDatabase {
       }
     }
     try {
-      await client.query(mode === 'read' ? 'BEGIN READ ONLY' : 'BEGIN');
-      await client.query(this.setSchema);
+      await client.query(`BEGIN${mode === 'read' ? ' READ ONLY' : ''}; ${this.setSchema}`);
       if (mode === 'write') await this.lock(client);
     } catch (error) {
       release(error instanceof Error ? error : new Error('Database connection setup failed.'));

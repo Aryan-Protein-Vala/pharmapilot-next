@@ -58,9 +58,9 @@ export default function GstReportsPage() {
       if (res.ok) {
         const json = await res.json();
         setData(json);
-      }
-    } catch (err) {
-      console.error("Failed to load GST reports", err);
+      } else throw new Error();
+    } catch {
+      error("GST report sync failed", "Check your connection and retry.");
     } finally {
       setLoading(false);
     }
@@ -80,7 +80,7 @@ export default function GstReportsPage() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `GSTR1_Return_${data.shop.gstin || "PHARMA"}_${indiaDate()}.json`;
+    link.download = `GST_Invoice_Review_${data.shop.gstin || "PHARMA"}_${indiaDate()}.json`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -102,7 +102,7 @@ export default function GstReportsPage() {
             </span>
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            GSTR-1 outward supplies, GSTR-3B ITC reconciliation, and Table 12 HSN summaries reconciled from posted invoices.
+            All posted invoices before returns. Review credit notes, debit notes, reporting period and input tax eligibility separately before filing.
           </p>
         </div>
 
@@ -121,7 +121,7 @@ export default function GstReportsPage() {
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-md bg-teal-600 hover:bg-teal-700 text-white shadow-sm transition-colors"
           >
             <Download className="w-3.5 h-3.5 stroke-[2]" />
-            <span>Export GSTR-1 Portal JSON</span>
+            <span>Export invoice JSON</span>
           </button>
 
           <button
@@ -158,7 +158,7 @@ export default function GstReportsPage() {
 
         <div className="p-3.5 rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm">
           <span className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
-            GSTR-3B Input Tax Credit (ITC)
+            Tax on purchase invoices
           </span>
           <div className="mt-1 text-xl font-bold font-mono text-teal-700 dark:text-teal-400 tabular-nums">
             {data ? formatINR(data.itc.totalItcPaise) : "₹0.00"}
@@ -168,12 +168,12 @@ export default function GstReportsPage() {
 
         <div className="p-3.5 rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm">
           <span className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
-            Net GST Liability
+            Tax difference
           </span>
           <div className="mt-1 text-xl font-bold font-mono text-navy-900 dark:text-slate-100 tabular-nums">
             {data ? formatINR(data.netPayablePaise) : "₹0.00"}
           </div>
-          <span className="text-[10px] text-slate-400">After ITC Offset</span>
+          <span className="text-[10px] text-slate-400">Sales less purchase tax, minimum zero</span>
         </div>
       </div>
 
@@ -197,7 +197,7 @@ export default function GstReportsPage() {
               : "border-transparent text-slate-500 hover:text-slate-700"
           }`}
         >
-          GSTR-3B ITC Summary (Purchases)
+          Purchase invoices
         </button>
         <button
           onClick={() => setActiveTab("hsn")}
@@ -276,9 +276,9 @@ export default function GstReportsPage() {
                   <th className="py-2.5 px-3">Distributor Name</th>
                   <th className="py-2.5 px-3">Supplier GSTIN</th>
                   <th className="py-2.5 px-3 text-right">Taxable (Inward)</th>
-                  <th className="py-2.5 px-3 text-right">Eligible CGST</th>
-                  <th className="py-2.5 px-3 text-right">Eligible SGST</th>
-                  <th className="py-2.5 px-3 text-right">Total ITC Claimable</th>
+                  <th className="py-2.5 px-3 text-right">CGST</th>
+                  <th className="py-2.5 px-3 text-right">SGST</th>
+                  <th className="py-2.5 px-3 text-right">Invoice tax</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-navy-700 font-sans">

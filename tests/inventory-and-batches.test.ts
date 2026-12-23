@@ -453,3 +453,31 @@ describe('4. Inventory REST API Endpoints', () => {
     expect(patchData.success).toBe(true);
   });
 });
+
+describe('Inventory corrections and discovery', () => {
+  it('finds a renamed medicine by rack and updated manufacturer and keeps zero reorder settings', async () => {
+    const item = await createMedicineMaster({ name: 'Inventory search check', packSize: 10 });
+    await updateMedicineMaster(item.id, {
+      name: 'Inventory search updated', rackLocation: 'TEST-RACK-420', manufacturerName: 'Test Labs 420',
+      reorderLevel: 0, reorderQty: 0,
+    });
+    for (const query of ['test-rack-420', 'test labs 420']) {
+      const { stockGrid } = await getInventoryStock({ query });
+      expect(stockGrid[0]).toMatchObject({ id: item.id, name: 'Inventory search updated', reorderLevel: 0, reorderQty: 0 });
+    }
+  });
+
+  it('preserves stock on price edits and rejects stale counts, invalid dates and negative values', async () => {
+    const item = await createMedicineMaster({ name: 'Batch change check', packSize: 10 });
+    const batch = { itemId: item.id, batchNo: 'DECIMAL', expiryDate: '12/30', mrp: 149.95, ptr: 85, quantity: 10 };
+    const { batchId } = await createOrRestockBatch(batch);
+    await createOrRestockBatch(batch);
+    await updateBatchDetails(batchId, { mrp: 152.75 });
+    for (const invalid of [{ currentStock: 8, expectedStock: 10 }, { currentStock: -1 },
+      { currentStock: 3, expiryDate: '99/30' }, { mrp: -1 }, { ptr: -1 }]) {
+      await expect(updateBatchDetails(batchId, invalid)).rejects.toThrow();
+    }
+    const { stockGrid } = await getInventoryStock({ query: 'Batch change check' });
+    expect(stockGrid[0].batches[0]).toMatchObject({ mrpPaise: 15275, ptrPaise: 8500, stockBase: 20 });
+  });
+});

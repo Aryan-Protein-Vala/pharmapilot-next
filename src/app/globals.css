@@ -87,8 +87,8 @@
 [data-theme="dark"],
 .dark {
   /* Dark Canvas & Surfaces */
-  --bg-canvas: #0B0F19;
-  --bg-surface: #0F172A;       /* Executive Navy base */
+  --bg-canvas: #0b131f;
+  --bg-surface: #111d2d;       /* Executive Navy base */
   --bg-elevated: #1E293B;      /* Executive Navy elevated */
   --bg-muted: #334155;
   --bg-hover: #1E293B;
@@ -101,8 +101,8 @@
 
   /* Typography */
   --text-primary: #F8FAFC;
-  --text-secondary: #94A3B8;
-  --text-muted: #64748B;
+  --text-secondary: #c0cddd;
+  --text-muted: #a2b4c9;
   --text-disabled: #475569;
 
   /* Clinical Teal Dark */
@@ -310,7 +310,8 @@ input[type="number"],
     width: var(--rail-expanded);
     box-shadow: var(--shadow-overlay);
   }
-  .workspace-rail nav { width: var(--rail-expanded); }
+  .workspace-rail nav { width: 100%; overflow-x: hidden; }
+  .workspace-rail nav p { white-space: nowrap; }
   .workspace-nav-link { min-height: 40px; }
   .workspace-rail .rail-label {
     opacity: 0;
@@ -345,6 +346,48 @@ input[type="number"],
   padding: 0 clamp(10px, 2vw, 20px);
   flex-shrink: 0;
   z-index: 30;
+}
+
+/* Dialog content must remain reachable in landscape and when zoomed. */
+@media screen {
+  #workspace-main .fixed.inset-0.items-center {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    align-items: safe center;
+    z-index: 60;
+  }
+  #workspace-main .fixed.inset-0.items-center > div { min-width: 0; }
+  #workspace-main:has(.fixed.inset-0) { overflow: hidden; }
+}
+
+/* Keep receipt paper light while making workspace controls legible at night. */
+@media screen {
+  [data-theme="dark"] .app-shell { color-scheme: dark; }
+  [data-theme="dark"] .app-shell :is(input:not([type="checkbox"],[type="radio"],[type="file"]), select, textarea) {
+    color: #edf4fb;
+    background-color: #0e1a29;
+    border-color: #465e76;
+    caret-color: #5eead4;
+  }
+  [data-theme="dark"] .app-shell :is(input, textarea)::placeholder { color: #97aabd; opacity: 1; }
+  [data-theme="dark"] .app-shell :is(input, select, textarea):focus-visible {
+    border-color: #2dd4bf;
+    outline: 2px solid #2dd4bf55;
+    outline-offset: 1px;
+  }
+  [data-theme="dark"] .app-shell input:is([type="checkbox"],[type="radio"]) { accent-color: #2dd4bf; }
+  [data-theme="dark"] .app-shell :is(button,a).bg-teal-600 { background-color: #08766e; }
+  [data-theme="dark"] .app-shell :is(button,a).bg-teal-600:hover { background-color: #09665f; }
+  [data-theme="dark"] .app-shell :is(.hover\:bg-slate-50,.hover\:bg-slate-100,.hover\:bg-slate-200):hover:not(.bg-white.text-slate-900 *) {
+    background-color: #2b4055;
+    color: #f1f5f9;
+  }
+  [data-theme="dark"] .app-shell :is(.text-slate-400,.text-slate-500,.text-slate-600):not(.bg-white.text-slate-900 *, .dark\:text-slate-200, .dark\:text-slate-300) {
+    color: var(--text-muted);
+  }
+  [data-theme="dark"] .app-shell :is(.text-teal-600,.text-teal-700):not(.bg-white.text-slate-900 *) { color: #5eead4; }
+  [data-theme="dark"] .app-shell :is(.text-rose-600,.text-red-600):not(.bg-white.text-slate-900 *) { color: #fda4af; }
+  [data-theme="dark"] .app-shell :is(.text-amber-600,.text-amber-700):not(.bg-white.text-slate-900 *) { color: #fcd34d; }
 }
 
 /* Toast Container */
@@ -671,4 +714,33 @@ input[type="number"],
   .sale-receipt { margin: 0 auto !important; }
   .sale-receipt[data-paper="58mm"] { width: 52mm !important; }
   .sale-receipt[data-paper="80mm"] { width: 72mm !important; }
+}
+
+@media print {
+  /* Only the selected receipt, even inside a return form or account drawer. */
+  body:has(.print-document) :is(body, .app-shell, .page-workspace, main, main *):has(.print-document) {
+    display: block !important;
+    position: static !important;
+    padding: 0 !important;
+    max-height: none !important;
+    height: auto !important;
+    max-width: none !important;
+    overflow: visible !important;
+    background: white !important;
+    box-shadow: none !important;
+    border: 0 !important;
+    backdrop-filter: none !important;
+  }
+  body:has(.print-document) :is(main, main *):has(.print-document) > :not(.print-document, :has(.print-document)) {
+    display: none !important;
+  }
+  .print-document {
+    max-height: none !important;
+    overflow: visible !important;
+    box-shadow: none !important;
+    margin: auto !important;
+    border: 0 !important;
+    padding: 0 !important;
+  }
+  .print-document[data-paper="80mm"] { width: 72mm !important; }
 }

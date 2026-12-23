@@ -148,7 +148,7 @@ export function Topbar({
         </div>
 
         {/* Settings Navigation Link */}
-        {(role === "admin" || role === "local") && <Link
+        {(role === "admin" || role === "local") && <Link prefetch={false}
           href="/settings"
           className="p-2 rounded-md border border-slate-200 dark:border-navy-700 bg-slate-50 dark:bg-navy-800 text-slate-600 dark:text-slate-300 hover:text-navy-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-navy-700 transition-colors"
           title="Store Settings & Pharmacy Identity"

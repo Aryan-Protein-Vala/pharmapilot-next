@@ -197,7 +197,7 @@ export async function getDashboardMetrics() {
   const lowStockItems: any[] = [];
   for (const row of lowStockRes.rows) {
     const st = Number(row.current_stock || 0);
-    const reorder = Number(row.reorder_level || 20);
+    const reorder = Number(row.reorder_level ?? 20);
     lowStockItems.push({
       id: String(row.item_id),
       name: String(row.name),
@@ -293,9 +293,11 @@ export async function getPosCatalog(limit: number = 50) {
   }
 
   // Customers & Doctors & Shop Profile (bounded limits for fast initial page load)
-  const customersRes = await db.execute(`SELECT id, name, phone, address, state_code FROM parties WHERE type IN ('customer','both') AND is_active = 1 ORDER BY name ASC LIMIT 100`);
-  const doctorsRes = await db.execute(`SELECT id, name, reg_no, clinic FROM doctors WHERE is_active = 1 ORDER BY name ASC LIMIT 100`);
-  const shopData = await getShopProfile();
+  const [customersRes, doctorsRes, shopRes] = await db.batch([
+    "SELECT id, name, phone, address, state_code FROM parties WHERE type IN ('customer','both') AND is_active = 1 ORDER BY name ASC LIMIT 100",
+    "SELECT id, name, reg_no, clinic FROM doctors WHERE is_active = 1 ORDER BY name ASC LIMIT 100",
+    "SELECT * FROM shop_profile WHERE id = 1",
+  ], 'read');
 
   const catalog = itemsRes.rows.map((row) => {
     const id = String(row.id);
@@ -326,7 +328,7 @@ export async function getPosCatalog(limit: number = 50) {
     catalog,
     customers: customersRes.rows,
     doctors: doctorsRes.rows,
-    shop: { ...shopData.profile, upiVpa: process.env.ERP_UPI_VPA || "" },
+    shop: { ...shopRes.rows[0], upiVpa: process.env.ERP_UPI_VPA || "" },
   };
 }
 
@@ -389,8 +391,10 @@ export async function searchPosItemsFTS(query: string, limit: number = 25, compo
     // 2. Fallback to LIKE if FTS yielded 0 results
     if (matchedItemIds.length === 0) {
       const likeRes = await db.execute({
-        sql: `SELECT id FROM items WHERE is_active = 1 AND (LOWER(name) LIKE LOWER(?) OR LOWER(generic_name) LIKE LOWER(?) OR barcode = ?) LIMIT ?`,
-        args: [`%${cleanQ}%`, `%${cleanQ}%`, cleanQ, limit],
+        sql: `SELECT i.id FROM items i LEFT JOIN manufacturers m ON m.id = i.manufacturer_id
+              WHERE i.is_active = 1 AND (LOWER(i.name) LIKE LOWER(?) OR LOWER(i.generic_name) LIKE LOWER(?)
+                OR LOWER(i.barcode) = LOWER(?) OR LOWER(m.name) LIKE LOWER(?)) ORDER BY i.name LIMIT ?`,
+        args: [`%${cleanQ}%`, `%${cleanQ}%`, cleanQ, `%${cleanQ}%`, limit],
       });
       matchedItemIds = likeRes.rows.map((r) => String(r.id));
     }
@@ -403,8 +407,8 @@ export async function searchPosItemsFTS(query: string, limit: number = 25, compo
   const placeholders = matchedItemIds.map(() => '?').join(',');
 
   // Parallel fetch: Items, Units, and Batches in 1 concurrent round-trip
-  const [itemsRes, unitsRes, batchesRes] = await Promise.all([
-    db.execute({
+  const [itemsRes, unitsRes, batchesRes] = await db.batch([
+    {
       sql: `
         SELECT
           i.id, i.name, i.generic_name, i.category, i.drug_form, i.hsn_code,
@@ -415,16 +419,16 @@ export async function searchPosItemsFTS(query: string, limit: number = 25, compo
         WHERE i.id IN (${placeholders})
       `,
       args: matchedItemIds,
-    }),
-    db.execute({
+    },
+    {
       sql: `
         SELECT id, item_id, unit_name, qty_in_base_unit, is_default_sale
         FROM item_units
         WHERE item_id IN (${placeholders})
       `,
       args: matchedItemIds,
-    }),
-    db.execute({
+    },
+    {
       sql: `
         SELECT
           b.id, b.item_id, b.batch_no, b.expiry_date, b.mrp_paise, b.ptr_paise,
@@ -436,8 +440,8 @@ export async function searchPosItemsFTS(query: string, limit: number = 25, compo
         ORDER BY b.expiry_date ASC
       `,
       args: matchedItemIds,
-    }),
-  ]);
+    },
+  ], 'read');
 
   const unitsMap = new Map<string, any[]>();
   for (const u of unitsRes.rows) {
@@ -1086,27 +1090,22 @@ export async function getRecentSalesReturns(limit: number = 20) {
     args: [limit],
   });
 
-  const returns = [];
-  for (const row of res.rows) {
-    const itemsRes = await db.execute({
-      sql: `
-        SELECT
-          sri.id, sri.item_id, sri.batch_id, sri.qty_base, sri.rate_paise,
-          sri.tax_paise, sri.line_total_paise, sri.disposition,
-          i.name as item_name, i.base_unit, b.batch_no, b.expiry_date
-        FROM sales_return_items sri
-        JOIN items i ON i.id = sri.item_id
-        JOIN batches b ON b.id = sri.batch_id
-        WHERE sri.return_id = ?
-      `,
-      args: [row.id],
-    });
-    returns.push({
-      ...row,
-      items: itemsRes.rows,
-    });
-  }
-  return returns;
+  if (!res.rows.length) return [];
+  const ids = res.rows.map((row) => row.id);
+  const items = await db.execute({
+    sql: `SELECT sri.return_id, sri.id, sri.item_id, sri.batch_id, sri.qty_base, sri.rate_paise,
+            sri.tax_paise, sri.line_total_paise, sri.disposition,
+            i.name as item_name, i.base_unit, b.batch_no, b.expiry_date
+          FROM sales_return_items sri
+          JOIN items i ON i.id = sri.item_id
+          JOIN batches b ON b.id = sri.batch_id
+          WHERE sri.return_id IN (${ids.map(() => '?').join(',')})`,
+    args: ids,
+  });
+  return res.rows.map((row) => ({
+    ...row,
+    items: items.rows.filter((item) => item.return_id === row.id),
+  }));
 }
 
 /**
@@ -1163,11 +1162,12 @@ export async function getInventoryStock(options?: {
           i.reorder_level, i.reorder_qty, m.name as manufacturer_name
         FROM items i
         LEFT JOIN manufacturers m ON m.id = i.manufacturer_id
-        WHERE i.is_active = 1 AND (LOWER(i.name) LIKE LOWER(?) OR LOWER(i.generic_name) LIKE LOWER(?) OR i.barcode LIKE ?)
-        ORDER BY i.name ASC
+        WHERE i.is_active = 1 AND (LOWER(i.name) LIKE LOWER(?) OR LOWER(i.generic_name) LIKE LOWER(?) OR LOWER(i.barcode) LIKE LOWER(?)
+          OR LOWER(i.rack_location) LIKE LOWER(?) OR LOWER(m.name) LIKE LOWER(?))
+        ORDER BY i.name ASC, i.id ASC
         LIMIT ? OFFSET ?
       `,
-      args: [`%${cleanQ}%`, `%${cleanQ}%`, `%${cleanQ}%`, limit, offset],
+      args: [...Array(5).fill(`%${cleanQ}%`), limit, offset],
     });
   } else {
     itemsRes = await db.execute({
@@ -1179,7 +1179,7 @@ export async function getInventoryStock(options?: {
         FROM items i
         LEFT JOIN manufacturers m ON m.id = i.manufacturer_id
         WHERE i.is_active = 1
-        ORDER BY i.name ASC
+        ORDER BY i.name ASC, i.id ASC
         LIMIT ? OFFSET ?
       `,
       args: [limit, offset],
@@ -1193,12 +1193,12 @@ export async function getInventoryStock(options?: {
   if (itemIds.length > 0) {
     const placeholders = itemIds.map(() => '?').join(',');
 
-    const [unitsRes, batchesRes] = await Promise.all([
-      db.execute({
+    const [unitsRes, batchesRes] = await db.batch([
+      {
         sql: `SELECT item_id, unit_name, qty_in_base_unit FROM item_units WHERE item_id IN (${placeholders}) AND is_default_sale = 1`,
         args: itemIds,
-      }),
-      db.execute({
+      },
+      {
         sql: `
           SELECT
             b.id, b.item_id, b.batch_no, b.expiry_date, b.mrp_paise, b.ptr_paise,
@@ -1210,8 +1210,8 @@ export async function getInventoryStock(options?: {
           ORDER BY b.expiry_date ASC
         `,
         args: itemIds,
-      }),
-    ]);
+      },
+    ], 'read');
 
     for (const u of unitsRes.rows) {
       unitMap.set(String(u.item_id), { unitName: String(u.unit_name), packSize: Number(u.qty_in_base_unit || 1) });
@@ -1271,8 +1271,8 @@ export async function getInventoryStock(options?: {
       baseUnit: String(row.base_unit || 'TAB'),
       saleUnit: u.unitName,
       packSize: u.packSize,
-      reorderLevel: Number(row.reorder_level || 20),
-      reorderQty: Number(row.reorder_qty || 100),
+      reorderLevel: Number(row.reorder_level ?? 20),
+      reorderQty: Number(row.reorder_qty ?? 100),
       barcode: String(row.barcode || ''),
       nearestExpiry: nearestExp,
       currentStockBase: itemStockBase,
@@ -1670,6 +1670,7 @@ export interface UpdateBatchDetailsPayload {
   ptrPaise?: number;
   ptr?: number;
   currentStock?: number;
+  expectedStock?: number;
   reason?: string;
 }
 
@@ -1693,6 +1694,10 @@ export async function updateBatchDetails(batchId: string, payload: UpdateBatchDe
     if (payload.currentStock !== undefined) {
       const currentQty = Number(b.current_qty_base || 0);
       const targetQty = Number(payload.currentStock);
+      if (!Number.isSafeInteger(targetQty) || targetQty < 0) throw new Error('Enter a non-negative whole physical count.');
+      if (payload.expectedStock !== undefined && payload.expectedStock !== currentQty) {
+        throw new Error('Stock changed since you opened this batch. Sync and check the count again.');
+      }
       diff = targetQty - currentQty;
 
       if (diff !== 0) {
@@ -1715,16 +1720,20 @@ export async function updateBatchDetails(batchId: string, payload: UpdateBatchDe
     }
 
     // Update batch metadata
-    const cleanBatchNo = payload.batchNo ? payload.batchNo.trim().toUpperCase() : String(b.batch_no);
+    const cleanBatchNo = (payload.batchNo ?? String(b.batch_no)).trim().toUpperCase();
+    if (!cleanBatchNo) throw new Error('Batch number is required.');
     let isoExpiry = String(b.expiry_date);
-    if (payload.expiryDate) {
+    if (payload.expiryDate !== undefined) {
       const parsed = parseExpiryInput(payload.expiryDate);
-      if (parsed.valid && parsed.isoExpiryDate) {
-        isoExpiry = parsed.isoExpiryDate;
-      }
+      if (!parsed.valid || !parsed.isoExpiryDate) throw new Error(parsed.error || 'Invalid expiry date.');
+      isoExpiry = parsed.isoExpiryDate;
     }
     const mrpPaise = payload.mrpPaise ?? (payload.mrp !== undefined ? rupeesToPaise(payload.mrp) : Number(b.mrp_paise));
     const ptrPaise = payload.ptrPaise ?? (payload.ptr !== undefined ? rupeesToPaise(payload.ptr) : Number(b.ptr_paise));
+
+    if (![mrpPaise, ptrPaise].every((value) => Number.isSafeInteger(value) && value >= 0)) {
+      throw new Error('Enter valid non-negative batch prices.');
+    }
 
     await db.execute({
       sql: `UPDATE batches SET batch_no = ?, expiry_date = ?, mrp_paise = ?, ptr_paise = ? WHERE id = ?`,
@@ -1918,10 +1927,10 @@ export async function updateShortbookStatus(id: string, status: 'pending' | 'ord
 export async function getPurchasesCatalog() {
   const db = await ensureDbReady();
 
-  const [suppliersRes, itemsRes, recentPurchasesRes, batchesRes] = await Promise.all([
-    db.execute(`SELECT id, name, gstin, state_code, phone FROM parties WHERE type IN ('supplier','both') AND is_active = 1 ORDER BY name ASC`),
-    db.execute(`SELECT id, name, generic_name, base_unit, gst_rate_bp FROM items WHERE is_active = 1 ORDER BY name ASC LIMIT 50`),
-    db.execute(`
+  const [suppliersRes, itemsRes, recentPurchasesRes, batchesRes] = await db.batch([
+    `SELECT id, name, gstin, state_code, phone FROM parties WHERE type IN ('supplier','both') AND is_active = 1 ORDER BY name ASC`,
+    `SELECT id, name, generic_name, base_unit, gst_rate_bp FROM items WHERE is_active = 1 ORDER BY name ASC LIMIT 50`,
+    `
       SELECT
         p.id, p.supplier_invoice_no, p.invoice_date, p.entry_no, p.subtotal_paise,
         p.cgst_paise, p.sgst_paise, p.igst_paise, p.total_paise, p.payment_mode,
@@ -1932,8 +1941,8 @@ export async function getPurchasesCatalog() {
       WHERE p.status = 'posted'
       ORDER BY p.invoice_date DESC, p.created_at DESC
       LIMIT 15
-    `),
-    db.execute(`
+    `,
+    `
       SELECT
         sm.batch_id,
         b.item_id, b.batch_no, b.expiry_date, b.mrp_paise,
@@ -1947,8 +1956,8 @@ export async function getPurchasesCatalog() {
       HAVING SUM(sm.qty_base_signed) > 0
       ORDER BY b.expiry_date ASC, i.name ASC
       LIMIT 50
-    `),
-  ]);
+    `,
+  ], 'read');
 
   const itemIds = itemsRes.rows.map((i) => String(i.id));
   const unitMap = new Map<string, { unitName: string; packSize: number }>();
@@ -2301,10 +2310,17 @@ export async function getGstReports() {
   const totalItc = itcCgst + itcSgst + itcIgst;
   const netPayable = Math.max(0, outwardTotalTax - totalItc);
 
-  // Prepare Official GSTR-1 Portal JSON Payload
+  // Invoice data for review. This is not a filing payload.
   const gstr1Payload = {
     gstin: String(shop.gstin),
-    fp: new Date().toISOString().slice(5, 7) + new Date().getFullYear(),
+    scope: 'All posted invoices, before returns. Review separately for filing.',
+    b2b: salesRes.rows.filter((s) => s.customer_gstin).map((s) => ({
+      gstin: s.customer_gstin, inv_no: s.invoice_no, dt: s.invoice_date,
+      txval: Number(paiseToRupeesStr(Number(s.subtotal_paise))),
+      camt: Number(paiseToRupeesStr(Number(s.cgst_paise))),
+      samt: Number(paiseToRupeesStr(Number(s.sgst_paise))),
+      iamt: Number(paiseToRupeesStr(Number(s.igst_paise))),
+    })),
     gt: Number(paiseToRupeesStr(outwardTaxable + outwardTotalTax)),
     cur_gt: Number(paiseToRupeesStr(outwardTaxable + outwardTotalTax)),
     b2cs: salesRes.rows.filter((s) => !s.customer_gstin).map((s) => ({
@@ -2316,8 +2332,8 @@ export async function getGstReports() {
       iamt: Number(paiseToRupeesStr(Number(s.igst_paise))),
     })),
     hsn: {
-      data: hsnRes.rows.map((h) => ({
-        num: 1,
+      data: hsnRes.rows.map((h, index) => ({
+        num: index + 1,
         hsn_sc: String(h.hsn_code),
         qty: Number(h.total_qty),
         uqc: 'OTH',
@@ -3394,7 +3410,7 @@ export async function processPurchaseReturn(payload: {
 
 export async function getPurchaseReturnsList(supplierId?: string) {
   const db = await ensureDbReady();
-  const filterSupplier = supplierId ? `WHERE pr.supplier_id = '${supplierId}'` : '';
+  const filterSupplier = supplierId ? 'WHERE pr.supplier_id = ?' : '';
 
   const returnsRes = await db.execute(`
     SELECT
@@ -3406,9 +3422,9 @@ export async function getPurchaseReturnsList(supplierId?: string) {
     JOIN parties p ON p.id = pr.supplier_id
     ${filterSupplier}
     ORDER BY pr.return_date DESC, pr.created_at DESC
-  `);
+  `, supplierId ? [supplierId] : []);
 
-  const returnIds = returnsRes.rows.map((r) => `'${r.id}'`).join(',');
+  const returnIds = returnsRes.rows.map((r) => r.id);
   const itemsMap = new Map<string, any[]>();
   if (returnIds.length > 0) {
     const itemsRes = await db.execute(`
@@ -3416,8 +3432,8 @@ export async function getPurchaseReturnsList(supplierId?: string) {
       FROM purchase_return_items pri
       JOIN items i ON i.id = pri.item_id
       JOIN batches b ON b.id = pri.batch_id
-      WHERE pri.return_id IN (${returnIds})
-    `);
+      WHERE pri.return_id IN (${returnIds.map(() => '?').join(',')})
+    `, returnIds);
     for (const r of itemsRes.rows) {
       const rid = String(r.return_id);
       const list = itemsMap.get(rid) || [];
@@ -3497,10 +3513,10 @@ export async function isStoreConfigured(): Promise<boolean> {
 
 export async function getShopProfile() {
   const db = await ensureDbReady();
-  const [shopRes, userRes] = await Promise.all([
-    db.execute('SELECT * FROM shop_profile WHERE id = 1'),
-    db.execute("SELECT id, name, username FROM users WHERE role_id = 'role_owner' OR id = 'user_admin' LIMIT 1"),
-  ]);
+  const [shopRes, userRes] = await db.batch([
+    'SELECT * FROM shop_profile WHERE id = 1',
+    "SELECT id, name, username FROM users WHERE role_id = 'role_owner' OR id = 'user_admin' LIMIT 1",
+  ], 'read');
   return {
     profile: shopRes.rows[0] || { id: 1, name: '', address: '', phone: '', email: '', gstin: '',
       drug_license_no_1: '', drug_license_no_2: '', pharmacist_name: '', pharmacist_reg_no: '', state_code: '' },

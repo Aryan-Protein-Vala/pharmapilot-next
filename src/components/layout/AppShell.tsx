@@ -41,14 +41,31 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (standalone) return;
-    const session = new AbortController();
-    fetch("/api/auth/session", { signal: session.signal })
-      .then(async (result) => {
-        if (result.status === 401) window.location.replace("/login");
-        else if (result.ok) setRole((await result.json()).role);
-      }).catch(() => {});
-    return () => session.abort();
-  }, [pathname, standalone]);
+    let identity: string | undefined;
+    let session: AbortController | undefined;
+    const checkSession = () => {
+      session?.abort();
+      session = new AbortController();
+      const { signal } = session;
+      fetch("/api/auth/session", { signal })
+        .then(async (result) => {
+          if (result.status === 401) return window.location.replace("/login");
+          if (!result.ok) return;
+          const account = await result.json();
+          if (signal.aborted) return;
+          const next = JSON.stringify([account.pharmacyId, account.username, account.role]);
+          if (identity && identity !== next) return window.location.reload();
+          identity = next;
+          setRole(account.role);
+        }).catch(() => {});
+    };
+    checkSession();
+    window.addEventListener("focus", checkSession);
+    return () => {
+      session?.abort();
+      window.removeEventListener("focus", checkSession);
+    };
+  }, [standalone]);
 
   useEffect(() => {
     if (standalone) return;
@@ -72,7 +89,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       controller?.abort();
       window.removeEventListener("pharmapilot_settings_updated", refresh);
     };
-  }, [pathname, standalone]);
+  }, [standalone]);
 
   function closeDrawer() {
     if (!drawerOpen) return;
@@ -95,7 +112,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             {pathname !== "/settings" && role !== "staff" && profile && !hasStoreIdentity(profile) && (
               <aside className="mx-auto mb-4 flex max-w-7xl flex-wrap items-center justify-between gap-3 rounded-xl border border-teal-200 bg-teal-50 p-3 text-sm text-teal-900 dark:border-teal-800 dark:bg-teal-950 dark:text-teal-100">
                 <span>Set up your pharmacy name, address, and state before posting bills.</span>
-                <Link href="/settings" className="rounded-lg bg-teal-700 px-3 py-2 font-semibold text-white hover:bg-teal-800">Set up store</Link>
+                <Link prefetch={false} href="/settings" className="rounded-lg bg-teal-700 px-3 py-2 font-semibold text-white hover:bg-teal-800">Set up store</Link>
               </aside>
             )}
             {children}

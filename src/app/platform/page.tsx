@@ -6,9 +6,9 @@ type Pharmacy = { id: string; code: string; name: string; status: 'active' | 'bl
 type Account = { id: string; name: string; username: string; role: 'admin' | 'staff'; active: number };
 type Reply = { pharmacies?: Pharmacy[]; accounts?: Account[]; created?: { id: string }; error?: string };
 
-const button = 'rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50';
+const button = 'rounded-lg border border-slate-300 dark:border-navy-600 bg-white dark:bg-navy-800 px-3 py-2 text-sm font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-navy-750 disabled:opacity-50';
 const primary = 'rounded-lg bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-teal-800 disabled:opacity-50';
-const input = 'w-full rounded-lg border border-slate-300 px-3 py-2 font-normal';
+const input = 'w-full rounded-lg border border-slate-300 dark:border-navy-600 px-3 py-2 font-normal dark:bg-navy-900';
 const labels = { active: 'Active', blocked: 'Blocked', archived: 'Archived' };
 
 async function platformRequest(method = 'GET', data?: object, pharmacy?: string, signal?: AbortSignal) {
@@ -97,52 +97,52 @@ export default function PlatformPage() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900">
-      <header className="border-b border-slate-200 bg-white">
+    <div className="min-h-screen bg-slate-50 dark:bg-navy-950 text-slate-900 dark:text-slate-100">
+      <header className="border-b border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800">
         <div className="mx-auto flex max-w-6xl items-center justify-between px-5 py-4">
-          <span className="font-semibold text-teal-800">PharmaPilot</span>
+          <span className="font-semibold text-teal-800 dark:text-teal-300">PharmaPilot</span>
           <button className={button} onClick={() => void logout()}>Sign out</button>
         </div>
       </header>
       <main className="mx-auto max-w-6xl space-y-6 px-5 py-7">
         <div>
           <h1 className="text-3xl font-semibold tracking-tight">Platform administration</h1>
-          <p className="mt-1 text-sm text-slate-600">Create pharmacy workspaces and manage who can sign in.</p>
+          <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">Create pharmacy workspaces and manage who can sign in.</p>
         </div>
-        {error && <p role="alert" className="rounded-lg bg-rose-50 p-3 text-sm text-rose-800">{error}</p>}
-        {notice && <p role="status" className="rounded-lg bg-teal-50 p-3 text-sm text-teal-900">{notice}</p>}
+        {error && <p role="alert" className="rounded-lg bg-rose-50 dark:bg-rose-950 p-3 text-sm text-rose-800 dark:text-rose-200">{error}</p>}
+        {notice && <p role="status" className="rounded-lg bg-teal-50 dark:bg-teal-950 p-3 text-sm text-teal-900 dark:text-teal-200">{notice}</p>}
         <div className="grid items-start gap-5 md:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)]">
-          <form method="post" onSubmit={create} className="space-y-4 rounded-xl border border-slate-200 bg-white p-5">
+          <form method="post" onSubmit={create} className="space-y-4 rounded-xl border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 p-5">
             <h2 className="text-lg font-semibold">Add pharmacy</h2>
             <label className="block text-sm font-semibold">Pharmacy name<input className={input} name="name" required maxLength={120} /></label>
             <label className="block text-sm font-semibold">Workspace code<input className={input} name="code" required minLength={3} maxLength={40} pattern="[a-z0-9][a-z0-9\-]{2,39}" autoCapitalize="none" />
-              <span className="text-xs font-normal text-slate-600">Use lowercase letters, numbers, and hyphens.</span>
+              <span className="text-xs font-normal text-slate-600 dark:text-slate-300">Use lowercase letters, numbers, and hyphens.</span>
             </label>
             <label className="block text-sm font-semibold">Owner name<input className={input} name="ownerName" required maxLength={100} /></label>
             <label className="block text-sm font-semibold">Owner user ID<input className={input} name="username" required minLength={3} maxLength={80} autoCapitalize="none" autoComplete="off" /></label>
             <label className="block text-sm font-semibold">Initial password<input className={input} name="password" type="password" required minLength={14} maxLength={256} autoComplete="new-password" />
-              <span className="text-xs font-normal text-slate-600">Use at least 14 characters. Share it privately with the owner.</span>
+              <span className="text-xs font-normal text-slate-600 dark:text-slate-300">Use at least 14 characters. Share it privately with the owner.</span>
             </label>
             <button className={primary} disabled={busy}>Create pharmacy</button>
           </form>
-          <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-5">
+          <section className="space-y-4 rounded-xl border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 p-5">
             <h2 className="text-lg font-semibold">Pharmacies</h2>
             <input className={input} type="search" aria-label="Search pharmacies" placeholder="Search name or workspace code" value={search} onChange={(event) => setSearch(event.target.value)} />
-            {!pharmacies && !error && <p className="text-sm text-slate-600">Loading pharmacies…</p>}
-            {visible?.length === 0 && <p className="text-sm text-slate-600">{search ? 'No matching pharmacies.' : 'No pharmacies added yet.'}</p>}
+            {!pharmacies && !error && <p className="text-sm text-slate-600 dark:text-slate-300">Loading pharmacies…</p>}
+            {visible?.length === 0 && <p className="text-sm text-slate-600 dark:text-slate-300">{search ? 'No matching pharmacies.' : 'No pharmacies added yet.'}</p>}
             <ul className="divide-y divide-slate-200">
               {visible?.map((pharmacy) => <li key={pharmacy.id} className="flex items-center justify-between gap-3 py-3">
-                <div className="min-w-0 break-words"><p className="font-semibold">{pharmacy.name}</p><p className="text-sm text-slate-600">{pharmacy.code} · {labels[pharmacy.status]} · {pharmacy.account_count} accounts</p></div>
+                <div className="min-w-0 break-words"><p className="font-semibold">{pharmacy.name}</p><p className="text-sm text-slate-600 dark:text-slate-300">{pharmacy.code} · {labels[pharmacy.status]} · {pharmacy.account_count} accounts</p></div>
                 <button type="button" className={button} aria-pressed={selectedId === pharmacy.id} aria-label={'Manage ' + pharmacy.name} disabled={busy} onClick={() => select(pharmacy.id)}>Manage</button>
               </li>)}
             </ul>
           </section>
         </div>
-        {selected && <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-5" aria-label="Selected pharmacy">
+        {selected && <section className="space-y-4 rounded-xl border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 p-5" aria-label="Selected pharmacy">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <h2 className="text-xl font-semibold">{selected.name}</h2>
-              <p className="text-sm text-slate-600">{labels[selected.status]}</p>
+              <p className="text-sm text-slate-600 dark:text-slate-300">{labels[selected.status]}</p>
             </div>
             <div className="flex flex-wrap gap-2">
               <a href={'/login?workspace=' + encodeURIComponent(selected.code)} target="_blank" rel="noreferrer" className={button}>Open pharmacy sign-in link</a>
@@ -162,9 +162,9 @@ export default function PlatformPage() {
             </div>
           </div>
           <h3 className="font-semibold">Workspace accounts</h3>
-          {!accounts && !error && <p className="text-sm text-slate-600">Loading accounts…</p>}
-          {accounts?.length === 0 && <p className="text-sm text-slate-600">No accounts yet.</p>}
-          {accounts && !accounts.some((account) => account.role === 'admin') && <form method="post" className="flex flex-wrap items-end gap-2 rounded-lg border border-slate-200 p-3" onSubmit={(event) => {
+          {!accounts && !error && <p className="text-sm text-slate-600 dark:text-slate-300">Loading accounts…</p>}
+          {accounts?.length === 0 && <p className="text-sm text-slate-600 dark:text-slate-300">No accounts yet.</p>}
+          {accounts && !accounts.some((account) => account.role === 'admin') && <form method="post" className="flex flex-wrap items-end gap-2 rounded-lg border border-slate-200 dark:border-navy-700 p-3" onSubmit={(event) => {
             event.preventDefault();
             const form = event.currentTarget;
             void update('POST', { ...Object.fromEntries(new FormData(form)), pharmacyId: selected.id }, 'Replacement owner created.').then((saved) => { if (saved) form.reset(); });
@@ -177,7 +177,7 @@ export default function PlatformPage() {
           <ul className="divide-y divide-slate-200">
             {accounts?.map((account) => <li key={account.id} className="space-y-2 py-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div><p className="font-semibold">{account.name}</p><p className="text-sm text-slate-600">{account.username} · {account.role === 'admin' ? 'Owner' : 'Staff'} · {account.active ? 'Active' : 'Blocked'}</p></div>
+                <div><p className="font-semibold">{account.name}</p><p className="text-sm text-slate-600 dark:text-slate-300">{account.username} · {account.role === 'admin' ? 'Owner' : 'Staff'} · {account.active ? 'Active' : 'Blocked'}</p></div>
                 <div className="flex flex-wrap gap-2">
                   <button type="button" className={button} disabled={busy} onClick={() => setResetId(account.id)}>Reset password</button>
                   <button type="button" className={button} disabled={busy} onClick={() => void update('PATCH', { pharmacyId: selected.id, account: { id: account.id, active: !account.active } }, account.active ? 'Account blocked and sessions ended.' : 'Account access restored.')}>{account.active ? 'Block account' : 'Unblock account'}</button>

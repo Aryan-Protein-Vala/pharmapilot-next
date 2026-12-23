@@ -110,7 +110,8 @@ export default function PosBillingPage() {
   const [heldBills, setHeldBills] = useState<HeldBill[]>([]);
 
   // Modals / Drawers
-  const [showBatchModalForLineIdx, setShowBatchModalForLineIdx] = useState<number | null>(null);
+  const [batchLineId, setBatchLineId] = useState<string | null>(null);
+  const batchDialog = useRef<HTMLDialogElement>(null);
   const [substituteItem, setSubstituteItem] = useState<CatalogItem | null>(null);
   const [matchingStock, setMatchingStock] = useState<{ itemId: string; items: CatalogItem[]; failed?: boolean }>();
   const [showRecallModal, setShowRecallModal] = useState(false);
@@ -146,16 +147,16 @@ export default function PosBillingPage() {
         for (const item of initialItems) {
           cache[item.id] = item;
         }
-        setItemCache(cache);
+        setItemCache((previous) => ({ ...previous, ...cache }));
         setCustomers(data.customers || []);
         setDoctors(data.doctors || []);
         setShop(data.shop || {});
         setSelectedCatalogItem((current) =>
           initialItems.find((item) => item.id === current?.id) ?? initialItems[0] ?? null
         );
-      }
-    } catch (err) {
-      console.error("Failed to load POS catalog", err);
+      } else throw new Error();
+    } catch {
+      error("Could not load billing data", "Refresh this page to try again.");
     } finally {
       setLoading(false);
     }
@@ -215,6 +216,11 @@ export default function PosBillingPage() {
   // 3. Hardware Barcode Scanner Wedge Listener (<35ms keystroke interval)
   useEffect(() => {
     const handleKeyDown = async (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement ||
+          e.target instanceof HTMLSelectElement || document.querySelector("dialog[open], main .fixed.inset-0")) {
+        barcodeBufferRef.current = "";
+        return;
+      }
       const now = Date.now();
       const gap = now - lastKeyTimeRef.current;
       lastKeyTimeRef.current = now;
@@ -248,8 +254,9 @@ export default function PosBillingPage() {
           }
 
           if (matchedItem) {
-            addItemWithFEFO(matchedItem.id, 1, "pack", matchedItem);
-            success("Barcode Scanned", `${matchedItem.name} added to cart via scanner.`);
+            if (addItemWithFEFO(matchedItem.id, 1, "pack", matchedItem)) {
+              success("Barcode Scanned", `${matchedItem.name} added to cart via scanner.`);
+            }
             barcodeBufferRef.current = "";
             e.preventDefault();
             return;
@@ -267,7 +274,7 @@ export default function PosBillingPage() {
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [itemCache]);
+  }, [itemCache, cartLines]);
 
   // Multi-batch FEFO auto-split logic
   const addItemWithFEFO = (itemId: string, requestedUnits = 1, unitMode: "pack" | "loose" = "pack", matchedItem?: CatalogItem) => {
@@ -293,7 +300,10 @@ export default function PosBillingPage() {
 
     for (const b of validBatches) {
       if (remainingBase <= 0) break;
-      const takeBase = Math.min(b.availableQtyBase, remainingBase);
+      const reserved = cartLines.reduce((sum, line) => line.batchId === b.id
+        ? sum + line.qty * (line.unitMode === "pack" ? item.packSize : 1) : sum, 0);
+      const takeBase = Math.min(b.availableQtyBase - reserved, remainingBase);
+      if (takeBase <= 0) continue;
       const canPack = unitMode === "pack" && takeBase % multiplier === 0;
       newSlices.push({
         id: `line_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -306,6 +316,10 @@ export default function PosBillingPage() {
       remainingBase -= takeBase;
     }
 
+    if (newSlices.length === 0) {
+      warning("No remaining stock", "All available units are already in this bill.");
+      return;
+    }
     if (remainingBase > 0) {
       warning("Partial Stock Allocated", `Only ${reqBase - remainingBase} of ${reqBase} ${item.baseUnit} available.`);
     }
@@ -317,6 +331,7 @@ export default function PosBillingPage() {
 
     setSelectedCatalogItem(item);
     setSearchQuery("");
+    return true;
   };
 
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -374,7 +389,7 @@ export default function PosBillingPage() {
     const grossPaise = Math.round(line.qty * unitMrpPaise);
     const discPaise = Math.round((grossPaise * (line.discountPct * 100)) / 10000);
     const lineTotalPaise = grossPaise - discPaise;
-    const gstRateBp = item?.gstRateBp || 1200;
+    const gstRateBp = item?.gstRateBp ?? 1200;
     const taxablePaise = Math.round((lineTotalPaise * 10000) / (10000 + gstRateBp));
     const taxPaise = lineTotalPaise - taxablePaise;
 
@@ -397,6 +412,13 @@ export default function PosBillingPage() {
       lineTotalPaise,
     };
   });
+
+  const batchLine = computedLines.find((line) => line.id === batchLineId);
+  useEffect(() => {
+    const dialog = batchDialog.current;
+    if (batchLineId && dialog) dialog.showModal();
+    return () => dialog?.close();
+  }, [batchLineId]);
 
   const subtotalPaise = computedLines.reduce((sum, l) => sum + l.taxablePaise, 0);
   const taxPaise = computedLines.reduce((sum, l) => sum + l.taxPaise, 0);
@@ -436,6 +458,10 @@ export default function PosBillingPage() {
   };
 
   const recallBill = (bill: HeldBill) => {
+    if (cartLines.length) {
+      warning("Bill in progress", "Hold the current bill before resuming a different one.");
+      return;
+    }
     setCartLines(bill.lines);
     setPatientName(bill.patientName);
     setPatientAddress(bill.patientAddress);
@@ -735,7 +761,8 @@ export default function PosBillingPage() {
                       {/* Batch Selector */}
                       <td className="py-2 px-2 text-center">
                         <button
-                          onClick={() => setShowBatchModalForLineIdx(line.idx)}
+                          onClick={() => setBatchLineId(line.id)}
+                          aria-haspopup="dialog" title="Change batch"
                           className="px-1.5 py-0.5 rounded text-[10px] font-mono font-medium border border-slate-200 dark:border-navy-700 hover:border-teal-500 bg-white dark:bg-navy-800 text-slate-700 dark:text-slate-300 transition-colors"
                         >
                           {line.batch?.batchNo || "Select"}
@@ -774,13 +801,14 @@ export default function PosBillingPage() {
                                 setCartLines((prev) => prev.filter((_, i) => i !== line.idx));
                               }
                             }}
-                            className="p-1 hover:text-rose-600 transition-colors"
+                            aria-label="Decrease quantity" className="p-1 hover:text-rose-600 transition-colors"
                           >
                             <Minus className="w-3 h-3 stroke-[2.5]" />
                           </button>
                           <input
                             type="number"
                             min="1"
+                            aria-label="Quantity" onFocus={(e) => e.target.select()}
                             value={line.qty}
                             onChange={(e) => {
                               const val = Math.max(1, parseInt(e.target.value, 10) || 1);
@@ -788,7 +816,7 @@ export default function PosBillingPage() {
                                 prev.map((l, i) => (i === line.idx ? { ...l, qty: val } : l))
                               );
                             }}
-                            className="w-8 text-center text-xs font-mono font-bold bg-transparent focus:outline-none"
+                            className="w-14 text-center text-xs font-mono font-bold bg-transparent focus:outline-none"
                           />
                           <button
                             onClick={() => {
@@ -796,7 +824,7 @@ export default function PosBillingPage() {
                                 prev.map((l, i) => (i === line.idx ? { ...l, qty: l.qty + 1 } : l))
                               );
                             }}
-                            className="p-1 hover:text-teal-600 transition-colors"
+                            aria-label="Increase quantity" className="p-1 hover:text-teal-600 transition-colors"
                           >
                             <Plus className="w-3 h-3 stroke-[2.5]" />
                           </button>
@@ -1037,6 +1065,38 @@ export default function PosBillingPage() {
         </div>
       </div>
 
+      {batchLine?.item && (
+        <dialog ref={batchDialog} aria-labelledby="batch-dialog-title" onCancel={() => setBatchLineId(null)}
+          className="m-auto w-[min(28rem,92vw)] max-h-[88dvh] rounded-xl bg-white p-5 text-slate-900 shadow-xl backdrop:bg-slate-950/60 dark:bg-navy-900 dark:text-slate-100">
+          <div className="flex items-center justify-between gap-3">
+            <h3 id="batch-dialog-title" className="font-semibold">Choose batch</h3>
+            <button type="button" aria-label="Close batch picker" onClick={() => setBatchLineId(null)} className="rounded p-2"><X size={16} /></button>
+          </div>
+          <p className="mb-4 text-sm text-slate-600 dark:text-slate-300">{batchLine.item.name} · {batchLine.qtyBase} {batchLine.item.baseUnit} needed</p>
+          <div className="space-y-2">
+            {batchLine.item.batches.map((batch) => {
+              const reserved = computedLines.reduce((sum, line) =>
+                line.id !== batchLine.id && line.batchId === batch.id ? sum + line.qtyBase : sum, 0);
+              const available = Math.max(0, batch.availableQtyBase - reserved);
+              const blocked = isBatchExpired(batch.expiryDate, indiaDate()) ? "Expired"
+                : available < batchLine.qtyBase ? "Insufficient stock" : "";
+              return (
+                <button key={batch.id} type="button" disabled={!!blocked} aria-pressed={batchLine.batchId === batch.id}
+                  className="block w-full rounded-lg border border-slate-200 p-3 text-left text-sm enabled:hover:border-teal-500 disabled:cursor-not-allowed disabled:opacity-60 dark:border-navy-700 aria-pressed:border-teal-500 aria-pressed:bg-teal-500/10"
+                  onClick={() => {
+                    setCartLines((lines) => lines.map((line) => line.id === batchLine.id ? { ...line, batchId: batch.id } : line));
+                    setBatchLineId(null);
+                  }}>
+                  <span className="flex justify-between gap-2 font-semibold"><span>{batch.batchNo}</span><span>{formatINR(batch.mrpPaise)} / {batchLine.item?.saleUnit}</span></span>
+                  <span className="mt-1 block text-xs text-slate-600 dark:text-slate-300">Exp {batch.expiryDate} · {available} {batchLine.item?.baseUnit} available</span>
+                  {blocked && <span className="text-xs text-rose-600 dark:text-rose-300">{blocked}</span>}
+                </button>
+              );
+            })}
+          </div>
+        </dialog>
+      )}
+
       {/* Slide-over Salt Substitute Drawer */}
       {substituteItem && (
         <div className="fixed inset-0 z-50 flex justify-end bg-navy-950/40 backdrop-blur-sm animate-in fade-in duration-200">
@@ -1055,7 +1115,7 @@ export default function PosBillingPage() {
               </div>
 
               <button
-                onClick={() => setSubstituteItem(null)}
+                aria-label="Close matching stock" onClick={() => setSubstituteItem(null)}
                 className="p-1 rounded-md text-slate-400 hover:text-navy-900 dark:hover:text-slate-100"
               >
                 <X className="w-4 h-4 stroke-[2]" />
@@ -1127,7 +1187,7 @@ export default function PosBillingPage() {
               <h3 className="font-bold text-sm text-navy-900 dark:text-slate-100">
                 Recall Parked Bills ({heldBills.length})
               </h3>
-              <button onClick={() => setShowRecallModal(false)} className="text-slate-400 hover:text-slate-600">
+              <button aria-label="Close held bills" onClick={() => setShowRecallModal(false)} className="text-slate-400 hover:text-slate-600">
                 <X className="w-4 h-4 stroke-[2]" />
               </button>
             </div>

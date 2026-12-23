@@ -11,9 +11,11 @@ const config: Config = {
     extend: {
       colors: {
         navy: {
+          950: "#090F19",
+          750: "#233549",
           900: "#0F172A", // Executive Deep Navy
-          800: "#1E293B",
-          700: "#334155",
+          800: "#182638",
+          700: "#32465C",
           600: "#475569",
         },
         teal: {
@@ -46,6 +48,7 @@ const config: Config = {
           greenText: "#065F46",
         }
       },
+      zIndex: { 60: "60" },
       fontFamily: {
         sans: ["Inter", "-apple-system", "BlinkMacSystemFont", "Segoe UI", "Roboto", "sans-serif"],
         mono: ["ui-monospace", "SFMono-Regular", "Menlo", "Monaco", "Consolas", "monospace"],

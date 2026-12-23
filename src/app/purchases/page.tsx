@@ -133,9 +133,10 @@ export default function PurchasesPage() {
   const [selectedItemId, setSelectedItemId] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
-  // Alphanumeric Search for 2.5L+ Medicine Master Catalog
+  // Search store medicines
   const [medSearchQuery, setMedSearchQuery] = useState("");
   const [medSearchResults, setMedSearchResults] = useState<any[]>([]);
+  const [searchFailed, setSearchFailed] = useState(false);
   const [isSearchingMed, setIsSearchingMed] = useState(false);
   const [showSearchDropdown, setShowSearchDropdown] = useState(false);
 
@@ -161,29 +162,14 @@ export default function PurchasesPage() {
         setSuppliers(data.suppliers || []);
         setItems(data.items || []);
         setRecentPurchases(data.recentPurchases || []);
-        if (data.availableBatches) {
-          setAvailableBatches(
-            data.availableBatches.map((b: any) => ({
-              batchId: String(b.batch_id || b.batchId),
-              itemId: String(b.item_id || b.itemId),
-              itemName: String(b.item_name || b.itemName),
-              batchNo: String(b.batch_no || b.batchNo),
-              expiryDate: String(b.expiry_date || b.expiryDate),
-              mrpPaise: Number(b.mrp_paise || b.mrpPaise),
-              ptrPaise: Number(b.ptr_paise || b.ptrPaise),
-              purchaseRatePaise: Number(b.purchase_rate_paise || b.purchaseRatePaise),
-              currentQtyBase: Number(b.current_qty_base || b.currentQtyBase),
-              gstRateBp: Number(b.gst_rate_bp || b.gstRateBp),
-            }))
-          );
-        }
+        // The returns request supplies the complete batch list, including items beyond the first page.
         if (data.suppliers && data.suppliers.length > 0) {
           setSupplierId((id) => id || data.suppliers[0].id);
           setReturnSupplierId((id) => id || data.suppliers[0].id);
         }
-      }
-    } catch (err) {
-      console.error("Failed to load purchases catalog", err);
+      } else throw new Error();
+    } catch {
+      error("Could not load purchases catalog", "Check your connection and retry.");
     } finally {
       setLoading(false);
     }
@@ -199,9 +185,9 @@ export default function PurchasesPage() {
         if (data.availableBatches) {
           setAvailableBatches(data.availableBatches);
         }
-      }
-    } catch (err) {
-      console.error("Failed to load purchase returns", err);
+      } else throw new Error();
+    } catch {
+      error("Could not load purchase returns", "Check your connection and retry.");
     } finally {
       setLoadingReturns(false);
     }
@@ -213,26 +199,27 @@ export default function PurchasesPage() {
   }, []);
 
   useEffect(() => {
+    setSearchFailed(false);
+    setMedSearchResults([]);
     if (!medSearchQuery.trim()) {
-      setMedSearchResults([]);
       setIsSearchingMed(false);
       return;
     }
+    setIsSearchingMed(true);
     const controller = new AbortController();
     const timer = setTimeout(async () => {
       try {
-        setIsSearchingMed(true);
         const res = await fetch(`/api/pos/search?q=${encodeURIComponent(medSearchQuery.trim())}&limit=15`, {
           signal: controller.signal,
         });
         if (res.ok) {
           const data = await res.json();
-          setMedSearchResults(data.results || data.items || []);
-        }
-      } catch (err: any) {
-        if (err.name !== "AbortError") console.error(err);
+          if (!controller.signal.aborted) setMedSearchResults(data.results || []);
+        } else throw new Error();
+      } catch {
+        if (!controller.signal.aborted) setSearchFailed(true);
       } finally {
-        setIsSearchingMed(false);
+        if (!controller.signal.aborted) setIsSearchingMed(false);
       }
     }, 80);
 
@@ -266,7 +253,7 @@ export default function PurchasesPage() {
     if (typeof itemOrIdToAdd === "object" && itemOrIdToAdd) {
       itm = itemOrIdToAdd;
     } else {
-      const id = (typeof itemOrIdToAdd === "string" ? itemOrIdToAdd : selectedItemId) || items[0]?.id;
+      const id = typeof itemOrIdToAdd === "string" ? itemOrIdToAdd : selectedItemId;
       itm = items.find((i) => i.id === id);
     }
     if (!itm) return;
@@ -658,12 +645,14 @@ export default function PurchasesPage() {
           {/* Quick Line Adder */}
           <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3 p-3 rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm relative">
             <div className="flex-1 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-              {/* Alphanumeric Instant Search Input for 2.5 Lakh Medicine Master */}
-              <div className="relative flex-1 min-w-[220px]">
+              {/* Search the store catalog */}
+              <div className="relative min-w-0 flex-1"
+                onKeyDown={(event) => { if (event.key === "Escape") setShowSearchDropdown(false); }}
+                onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setShowSearchDropdown(false); }}>
                 <Search className="absolute left-2.5 top-2.5 w-3.5 h-3.5 text-slate-400 pointer-events-none" />
                 <input
                   type="text"
-                  placeholder="Search 2.5L+ medicines (e.g. Dolo, Augmentin)..."
+                  placeholder="Search store medicines or barcodes…"
                   value={medSearchQuery}
                   onChange={(e) => {
                     setMedSearchQuery(e.target.value);
@@ -674,13 +663,18 @@ export default function PurchasesPage() {
                   }}
                   className="w-full h-8 pl-8 pr-2 rounded-md border border-slate-200 dark:border-navy-700 bg-slate-50 dark:bg-navy-900 text-xs font-medium placeholder:text-slate-400 focus:outline-none focus:border-teal-500"
                 />
-                {showSearchDropdown && medSearchResults.length > 0 && (
+                {showSearchDropdown && medSearchQuery.trim() && (
                   <div className="absolute left-0 top-full mt-1 w-full max-h-64 overflow-y-auto bg-white dark:bg-navy-900 border border-slate-200 dark:border-navy-700 rounded-md shadow-xl z-50 divide-y divide-slate-100 dark:divide-navy-800">
+                    {isSearchingMed ? <p role="status" className="p-3 text-sm">Searching store…</p>
+                      : searchFailed ? <p role="alert" className="p-3 text-sm">Search failed. Please try again.</p>
+                      : !medSearchResults.length && <p role="status" className="p-3 text-sm">
+                        No store match. <Link href="/catalog" className="font-semibold underline">Find it in Medicine catalog</Link>
+                      </p>}
                     {medSearchResults.map((item) => (
-                      <div
+                      <button type="button"
                         key={item.id}
                         onClick={() => handleSelectSearchedItem(item)}
-                        className="p-2.5 hover:bg-slate-50 dark:hover:bg-navy-800 cursor-pointer flex flex-col text-left transition-colors"
+                        className="w-full p-2.5 hover:bg-slate-50 dark:hover:bg-navy-800 cursor-pointer flex flex-col text-left transition-colors"
                       >
                         <div className="flex items-center justify-between">
                           <span className="text-xs font-bold text-navy-900 dark:text-slate-100">{item.name}</span>
@@ -693,7 +687,7 @@ export default function PurchasesPage() {
                             {item.genericName}
                           </span>
                         )}
-                      </div>
+                      </button>
                     ))}
                   </div>
                 )}
@@ -718,7 +712,7 @@ export default function PurchasesPage() {
               <button
                 type="button"
                 onClick={() => addLine()}
-                disabled={!selectedItemId && items.length === 0}
+                disabled={!selectedItemId}
                 className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-md bg-teal-600 hover:bg-teal-700 text-white shadow-xs transition-colors shrink-0 disabled:opacity-50"
               >
                 <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
@@ -836,7 +830,7 @@ export default function PurchasesPage() {
                       <td className="py-2 px-2 text-right">
                         <input
                           type="text"
-                          aria-label="PTR per pack"
+                          inputMode="decimal" aria-label="PTR per pack"
                           value={line.ptrRupees}
                           onChange={(e) => {
                             const val = e.target.value;
@@ -844,13 +838,13 @@ export default function PurchasesPage() {
                               prev.map((l, i) => (i === line.idx ? { ...l, ptrRupees: val } : l))
                             );
                           }}
-                          className="w-16 h-7 px-1.5 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-900 font-mono text-xs text-right"
+                          className="w-24 h-8 px-1.5 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-900 font-mono text-xs text-right"
                         />
                       </td>
                       <td className="py-2 px-2 text-right">
                         <input
                           type="text"
-                          aria-label="MRP per pack"
+                          inputMode="decimal" aria-label="MRP per pack"
                           value={line.mrpRupees}
                           onChange={(e) => {
                             const val = e.target.value;
@@ -858,7 +852,7 @@ export default function PurchasesPage() {
                               prev.map((l, i) => (i === line.idx ? { ...l, mrpRupees: val } : l))
                             );
                           }}
-                          className="w-16 h-7 px-1.5 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-900 font-mono text-xs text-right"
+                          className="w-24 h-8 px-1.5 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-900 font-mono text-xs text-right"
                         />
                       </td>
                       <td className="py-2 px-2 text-center font-mono">
@@ -872,7 +866,7 @@ export default function PurchasesPage() {
                       </td>
                       <td className="py-2 px-2 text-center">
                         <button
-                          onClick={() => setLines((prev) => prev.filter((_, i) => i !== line.idx))}
+                          aria-label="Remove purchase line" onClick={() => setLines((prev) => prev.filter((_, i) => i !== line.idx))}
                           className="p-1 rounded text-slate-400 hover:text-rose-600 transition-colors"
                         >
                           <Trash2 className="w-3.5 h-3.5 stroke-[2]" />
@@ -1266,7 +1260,7 @@ export default function PurchasesPage() {
       {/* ==================================================================== */}
       {printDebitNote && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-2xl rounded-xl bg-white p-6 shadow-2xl border border-slate-200 text-slate-900 font-sans max-h-[90vh] overflow-y-auto">
+          <div className="print-document w-full max-w-2xl rounded-xl bg-white p-6 shadow-2xl border border-slate-200 text-slate-900 font-sans max-h-[90vh] overflow-y-auto">
             {/* Header */}
             <div className="flex justify-between items-start pb-4 border-b border-slate-200">
               <div>
@@ -1321,7 +1315,7 @@ export default function PurchasesPage() {
                     <th className="p-2">Expiry</th>
                     <th className="p-2 text-right">Return Qty</th>
                     <th className="p-2 text-right">Rate (₹)</th>
-                    <th className="p-2 text-center">GST %</th>
+                    <th className="p-2 text-center">GST (₹)</th>
                     <th className="p-2 text-right">Total (₹)</th>
                   </tr>
                 </thead>
@@ -1331,10 +1325,10 @@ export default function PurchasesPage() {
                       <td className="p-2 font-sans font-semibold text-slate-900">{l.itemName || l.item_name}</td>
                       <td className="p-2">{l.batchNo || l.batch_no}</td>
                       <td className="p-2 text-rose-600">{l.expiryDate || l.expiry_date}</td>
-                      <td className="p-2 text-right font-bold">{l.qtyBase || l.qty_base} Packs</td>
-                      <td className="p-2 text-right">{formatINR(l.ratePaise || l.rate_paise)}</td>
-                      <td className="p-2 text-center">{((l.gstRateBp || 1200) / 100).toFixed(0)}%</td>
-                      <td className="p-2 text-right font-bold">{formatINR(l.lineTotalPaise || l.line_total_paise)}</td>
+                      <td className="p-2 text-right font-bold">{l.qtyBase ?? l.qty_base} units</td>
+                      <td className="p-2 text-right">{formatINR(l.ratePaise ?? l.rate_paise)}</td>
+                      <td className="p-2 text-center">{formatINR(l.taxPaise ?? l.tax_paise)}</td>
+                      <td className="p-2 text-right font-bold">{formatINR(l.lineTotalPaise ?? l.line_total_paise)}</td>
                     </tr>
                   ))}
                 </tbody>

@@ -341,7 +341,6 @@ export function SalesReturnModal({
         shop,
         customerName: cust?.name || patientName || "Walk-in Retail Customer",
         customerPhone: cust?.phone || "",
-        items: returnLines,
       };
 
       setCreditNoteReceipt(receiptData);
@@ -811,7 +810,7 @@ export function SalesReturnModal({
                     <span className="font-mono">{formatINR(taxablePaise)}</span>
                   </div>
                   <div className="flex justify-between text-slate-500 dark:text-slate-400">
-                    <span>GST (Estimated 12%):</span>
+                    <span>GST:</span>
                     <span className="font-mono">{formatINR(taxPaise)}</span>
                   </div>
                   <div className="flex justify-between items-center pt-1 border-t border-slate-200 dark:border-navy-700 text-sm font-bold text-navy-900 dark:text-slate-100">
@@ -918,6 +917,7 @@ export function SalesReturnModal({
                                     baseUnit: itm.base_unit || "TAB",
                                     qtyBase: itm.qty_base,
                                     ratePaise: itm.rate_paise,
+                                    lineTotalPaise: itm.line_total_paise,
                                     disposition: itm.disposition,
                                   })),
                                 });
@@ -1019,7 +1019,7 @@ export function SalesReturnModal({
 
             {/* Printable Container */}
             <div
-              className={`mt-4 mx-auto p-4 bg-white border border-slate-200 text-slate-900 ${
+              data-paper={printFormat} className={`print-document mt-4 mx-auto p-4 bg-white border border-slate-200 text-slate-900 ${
                 printFormat === "80mm" ? "max-w-[360px] text-xs font-mono" : "w-full text-xs"
               }`}
             >
@@ -1032,7 +1032,8 @@ export function SalesReturnModal({
                   {creditNoteReceipt.shop?.address}
                 </div>
                 <div className="text-[10px] text-slate-600 font-mono">
-                  GSTIN: {creditNoteReceipt.shop?.gstin} · DL: {creditNoteReceipt.shop?.drug_license_no_1}
+                  {[creditNoteReceipt.shop?.gstin && `GSTIN: ${creditNoteReceipt.shop.gstin}`,
+                    creditNoteReceipt.shop?.drug_license_no_1 && `DL: ${creditNoteReceipt.shop.drug_license_no_1}`].filter(Boolean).join(" · ")}
                 </div>
                 <div className="mt-1 inline-block px-2 py-0.5 text-[10px] font-bold bg-slate-100 text-slate-800 border border-slate-300 rounded uppercase">
                   TAX CREDIT NOTE / GRAHAK WAPSI RASEED
@@ -1077,10 +1078,10 @@ export function SalesReturnModal({
                             Batch {l.batchNo} · Exp {l.expiryDate} · {l.disposition === "restock" ? "Restocked" : "Damaged"}
                           </div>
                         </td>
-                        <td className="py-1 text-center font-mono">{l.qtyBase}</td>
+                        <td className="py-1 text-center font-mono">{l.qtyBase} {l.baseUnit}</td>
                         <td className="py-1 text-right font-mono">{formatINR(l.ratePaise)}</td>
                         <td className="py-1 text-right font-mono font-bold">
-                          {formatINR(Math.round(l.qtyBase * l.ratePaise))}
+                          {formatINR(l.lineTotalPaise)}
                         </td>
                       </tr>
                     ))}
@@ -1091,7 +1092,7 @@ export function SalesReturnModal({
               {/* Totals */}
               <div className="py-3 flex flex-col gap-1 text-right text-xs">
                 <div>Taxable Value: <span className="font-mono">{formatINR(creditNoteReceipt.subtotalPaise)}</span></div>
-                <div>GST Reversal (12%): <span className="font-mono">{formatINR(creditNoteReceipt.taxPaise)}</span></div>
+                <div>GST reversal: <span className="font-mono">{formatINR(creditNoteReceipt.taxPaise)}</span></div>
                 <div className="text-sm font-bold font-mono text-navy-900 pt-1.5 border-t border-slate-300 flex justify-between">
                   <span>NET REFUND:</span>
                   <span>{formatINR(creditNoteReceipt.totalPaise)}</span>
@@ -1107,9 +1108,8 @@ export function SalesReturnModal({
 
               {/* Compliance Note & Signatory */}
               <div className="pt-3 border-t border-slate-200 mt-2 text-[9px] text-slate-500 text-center">
-                <div>Issued under Drugs & Cosmetics Rules 1945. Returned items inspected for seal integrity.</div>
                 <div className="mt-4 pt-1 border-t border-slate-300 inline-block px-6">
-                  Pharmacist Signatory (Rahul Sharma, B.Pharm)
+                  Pharmacist signature{creditNoteReceipt.shop?.pharmacist_name && ` · ${creditNoteReceipt.shop.pharmacist_name}`}
                 </div>
               </div>
             </div>

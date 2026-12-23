@@ -254,7 +254,7 @@ export default function ComplianceRegisterPage() {
           <span className="text-xs font-semibold text-navy-900 dark:text-slate-100">
             Audit Records ({filteredRecords.length})
           </span>
-          <span className="text-[10px] text-slate-400 font-mono">Form 20B/21B Compliant</span>
+          <span className="text-[10px] text-slate-400 font-mono">Schedule register</span>
         </div>
 
         <div className="overflow-x-auto">

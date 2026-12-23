@@ -2,7 +2,7 @@
 
 import { indiaDate } from "@/lib/dates";
 import Link from "next/link";
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
 import {
   Package,
   AlertTriangle,
@@ -211,6 +211,7 @@ export default function InventoryPage() {
 
   // Form states for Edit Medicine
   const [editMedName, setEditMedName] = useState("");
+  const [editMedManufacturer, setEditMedManufacturer] = useState("");
   const [editMedGeneric, setEditMedGeneric] = useState("");
   const [editMedRack, setEditMedRack] = useState("");
   const [editMedHsn, setEditMedHsn] = useState("");
@@ -244,51 +245,65 @@ export default function InventoryPage() {
   const pageSize = 25;
 
   // Fetch Inventory and Shortbook
-  const fetchInventory = async (query = "", page = currentPage) => {
+  const inventoryRequest = useRef<AbortController | null>(null);
+  const shortbookRequest = useRef<AbortController | null>(null);
+  const fetchInventory = async (query = searchQuery, page = currentPage) => {
+    inventoryRequest.current?.abort();
+    const controller = new AbortController();
+    inventoryRequest.current = controller;
     try {
       setLoading(true);
       const offset = (page - 1) * pageSize;
       const url = query.trim()
         ? `/api/inventory?q=${encodeURIComponent(query.trim())}&limit=${pageSize}&offset=${offset}`
         : `/api/inventory?limit=${pageSize}&offset=${offset}`;
-      const res = await fetch(url);
+      const res = await fetch(url, { signal: controller.signal });
       if (res.ok) {
         const data = await res.json();
+        if (controller.signal.aborted) return;
         setStockGrid(data.stockGrid || []);
         setGrandCostPaise(data.grandCostPaise || 0);
         setGrandMrpPaise(data.grandMrpPaise || 0);
         setRecentMovements(data.recentMovements || []);
-      }
-    } catch (err) {
-      console.error("Failed to fetch inventory", err);
+      } else throw new Error();
+    } catch {
+      if (!controller.signal.aborted) error("Inventory sync failed", "Showing previous results. Try Sync again.");
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
   };
 
   const fetchShortbook = async () => {
+    shortbookRequest.current?.abort();
+    const controller = new AbortController();
+    shortbookRequest.current = controller;
     try {
-      const res = await fetch("/api/inventory/shortbook");
+      const res = await fetch("/api/inventory/shortbook", { signal: controller.signal });
       if (res.ok) {
         const data = await res.json();
+        if (controller.signal.aborted) return;
         setShortbookItems(data.shortbookItems || []);
         setLowStockItems(data.lowStockItems || []);
         setDistributors(data.distributors || []);
-      }
-    } catch (err) {
-      console.error("Failed to fetch shortbook", err);
+      } else throw new Error();
+    } catch {
+      if (!controller.signal.aborted) error("Shortbook sync failed", "Try Sync again.");
     }
   };
 
   useEffect(() => {
     const timer = setTimeout(() => {
       fetchInventory(searchQuery, currentPage);
-    }, 150);
-    return () => clearTimeout(timer);
+    }, searchQuery ? 150 : 0);
+    return () => {
+      clearTimeout(timer);
+      inventoryRequest.current?.abort();
+    };
   }, [searchQuery, currentPage]);
 
   useEffect(() => {
     fetchShortbook();
+    return () => shortbookRequest.current?.abort();
   }, []);
 
   useEffect(() => {
@@ -328,7 +343,15 @@ export default function InventoryPage() {
 
   function closeMedicineForm() {
     setShowAddMedicineModal(false);
-    if (referencePack === null) return;
+    setIncludeInitialBatch(false);
+    setNewBatchNo("");
+    setNewBatchExpiry("");
+    setNewBatchMrp("");
+    setNewBatchPtr("");
+    setNewBatchQty("");
+    setNewMedRack("");
+    setNewMedReorderLevel("20");
+    setNewMedReorderQty("100");
     setReferencePack(null);
     setNewMedName("");
     setNewMedGeneric("");
@@ -340,7 +363,7 @@ export default function InventoryPage() {
     setNewMedBaseUnit("TAB");
     setNewMedPackUnit("STRIP");
     setNewMedPackSize("10");
-    window.history.replaceState(null, "", "/inventory");
+    if (referencePack !== null) window.history.replaceState(null, "", "/inventory");
   }
 
   // Row Expand Toggle
@@ -394,6 +417,7 @@ export default function InventoryPage() {
       setAdjustQty("");
       setAdjustReason("");
       fetchInventory();
+      fetchShortbook();
     } catch (err: any) {
       error("Error", err.message || "Failed to adjust stock.");
     } finally {
@@ -450,22 +474,9 @@ export default function InventoryPage() {
 
       success("Medicine Created", `Master formulation "${newMedName}" added to catalog.`);
       closeMedicineForm();
-      // Reset form
-      setNewMedName("");
-      setNewMedGeneric("");
-      setNewMedManufacturer("");
-      setNewMedRack("");
-      setNewMedBarcode("");
-      setIncludeInitialBatch(false);
-      setNewBatchNo("");
-      setNewBatchExpiry("");
-      setNewBatchMrp("");
-      setNewBatchPtr("");
-      setNewBatchQty("");
-
       setSearchQuery(newMedName);
       setCurrentPage(1);
-      fetchInventory(newMedName, 1);
+      if (searchQuery === newMedName && currentPage === 1) fetchInventory();
       fetchShortbook();
     } catch (err: any) {
       error("Error", err.message || "Failed to add medicine.");
@@ -473,6 +484,18 @@ export default function InventoryPage() {
       setSubmittingNewMed(false);
     }
   };
+
+  function closeRestock() {
+    setShowAddBatchModal(false);
+    setTargetBatchItemId("");
+    setTargetBatchNo("");
+    setTargetBatchExpiry("");
+    setTargetBatchMrp("");
+    setTargetBatchPtr("");
+    setTargetBatchQty("");
+    setTargetBatchMoveType("opening");
+    setAddBatchPreselectedItem(null);
+  }
 
   // Add / Restock Batch Submission
   const handleAddBatchSubmit = async (e: React.FormEvent) => {
@@ -512,16 +535,9 @@ export default function InventoryPage() {
       }
 
       success("Batch Recorded", `Batch ${targetBatchNo.toUpperCase()} created/restocked.`);
-      setShowAddBatchModal(false);
-      setTargetBatchItemId("");
-      setTargetBatchNo("");
-      setTargetBatchExpiry("");
-      setTargetBatchMrp("");
-      setTargetBatchPtr("");
-      setTargetBatchQty("");
-      setAddBatchPreselectedItem(null);
-
+      closeRestock();
       fetchInventory();
+      fetchShortbook();
     } catch (err: any) {
       error("Error", err.message || "Failed to add batch.");
     } finally {
@@ -543,6 +559,7 @@ export default function InventoryPage() {
           id: selectedMedicineToEdit.id,
           name: editMedName.trim(),
           genericName: editMedGeneric.trim(),
+          manufacturerName: editMedManufacturer.trim() === selectedMedicineToEdit.manufacturer ? undefined : editMedManufacturer.trim(),
           rackLocation: editMedRack.trim().toUpperCase(),
           hsnCode: editMedHsn.trim(),
           gstRateBp: Math.round(Number(editMedGst) * 100),
@@ -561,7 +578,10 @@ export default function InventoryPage() {
       success("Medicine Updated", `Master "${editMedName}" updated.`);
       setShowEditMedicineModal(false);
       setSelectedMedicineToEdit(null);
-      fetchInventory();
+      if (searchQuery && editMedName.trim() !== selectedMedicineToEdit.name && searchQuery !== editMedName.trim()) {
+        setSearchQuery(editMedName.trim());
+        setCurrentPage(1);
+      } else fetchInventory();
       fetchShortbook();
     } catch (err: any) {
       error("Error", err.message || "Failed to update medicine.");
@@ -586,7 +606,8 @@ export default function InventoryPage() {
       };
 
       if (editBatchPhysicalStock !== "") {
-        payload.currentStock = parseInt(editBatchPhysicalStock, 10);
+        payload.currentStock = Number(editBatchPhysicalStock);
+        payload.expectedStock = selectedBatchToEdit.batch.stockBase;
         payload.reason = editBatchReason.trim() || "Chemist Direct Physical Count Audit";
       }
 
@@ -605,6 +626,7 @@ export default function InventoryPage() {
       setShowEditBatchModal(false);
       setSelectedBatchToEdit(null);
       fetchInventory();
+      fetchShortbook();
     } catch (err: any) {
       error("Error", err.message || "Failed to update batch.");
     } finally {
@@ -680,20 +702,7 @@ export default function InventoryPage() {
     }
   };
 
-  // Filtered Stock Grid
-  const filteredStock = useMemo(() => {
-    const q = searchQuery.toLowerCase().trim();
-    if (!q) return stockGrid;
-    return stockGrid.filter((item) => {
-      return (
-        item.name.toLowerCase().includes(q) ||
-        item.genericName.toLowerCase().includes(q) ||
-        item.manufacturer.toLowerCase().includes(q) ||
-        item.rackLocation.toLowerCase().includes(q) ||
-        item.barcode.includes(q)
-      );
-    });
-  }, [stockGrid, searchQuery]);
+  const filteredStock = stockGrid;
 
   // Flat Batches for Expiry Radar
   const allActiveBatches = useMemo(() => {
@@ -901,7 +910,7 @@ export default function InventoryPage() {
           </button>
 
           <button
-            onClick={() => setShowAdjustModal(true)}
+            onClick={() => { setAdjustBatchId(""); setAdjustQty(""); setAdjustType("adjustment"); setAdjustReason(""); setShowAdjustModal(true); }}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 shadow-sm transition-colors"
           >
             <ArrowUpDown className="w-3.5 h-3.5 text-slate-500" />
@@ -934,7 +943,7 @@ export default function InventoryPage() {
       <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
         <div className="p-3 rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm">
           <span className="text-[10px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
-            Valuation @ Cost (PTR)
+            Cost value (PTR, this page)
           </span>
           <div className="mt-1 text-lg font-bold font-mono text-navy-900 dark:text-slate-100 tabular-nums">
             {formatINR(grandCostPaise)}
@@ -943,7 +952,7 @@ export default function InventoryPage() {
 
         <div className="p-3 rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm">
           <span className="text-[10px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
-            Valuation @ Retail (MRP)
+            Retail value (MRP, this page)
           </span>
           <div className="mt-1 text-lg font-bold font-mono text-teal-700 dark:text-teal-400 tabular-nums">
             {formatINR(grandMrpPaise)}
@@ -952,7 +961,7 @@ export default function InventoryPage() {
 
         <div className="p-3 rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm">
           <span className="text-[10px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
-            Active Catalog SKUs
+            Medicines on this page
           </span>
           <div className="mt-1 text-lg font-bold font-mono text-navy-900 dark:text-slate-100 tabular-nums">
             {stockGrid.length} Formulations
@@ -976,8 +985,8 @@ export default function InventoryPage() {
       </div>
 
       {/* Navigation Tabs */}
-      <div className="flex items-center justify-between gap-4 border-b border-slate-200 dark:border-navy-800">
-        <div className="flex items-center gap-1">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-navy-800">
+        <div className="flex max-w-full items-center gap-1 overflow-x-auto whitespace-nowrap [&>button]:shrink-0">
           <button
             onClick={() => setActiveTab("stock")}
             className={`px-3.5 py-2 text-xs font-semibold border-b-2 transition-colors ${
@@ -1029,7 +1038,7 @@ export default function InventoryPage() {
         </div>
 
         {/* Search input */}
-        <div className="relative w-64 pb-1">
+        <div className="relative w-full pb-1 md:w-64">
           <input
             type="text"
             placeholder="Search medicine, rack, barcode..."
@@ -1082,11 +1091,13 @@ export default function InventoryPage() {
                         onClick={() => toggleExpandItem(item.id)}
                       >
                         <td className="py-2.5 px-2 text-center text-slate-400">
+                          <button type="button" aria-expanded={isExpanded} aria-label={`Batches for ${item.name}`} className="p-1">
                           {isExpanded ? (
                             <ChevronDown className="w-3.5 h-3.5 text-teal-600 inline" />
                           ) : (
                             <ChevronRight className="w-3.5 h-3.5 inline" />
                           )}
+                          </button>
                         </td>
                         <td className="py-2.5 px-3">
                           <div className="flex items-center gap-2">
@@ -1127,7 +1138,8 @@ export default function InventoryPage() {
                                 setSelectedMedicineToEdit(item);
                                 setEditMedName(item.name);
                                 setEditMedGeneric(item.genericName);
-                                setEditMedRack(item.rackLocation);
+                                setEditMedRack(item.rackLocation === "—" ? "" : item.rackLocation);
+                                setEditMedManufacturer(item.manufacturer);
                                 setEditMedHsn(item.hsnCode || "3004");
                                 setEditMedGst(String((item.gstRateBp ?? 1200) / 100));
                                 setEditMedReorderLevel(String(item.reorderLevel));
@@ -1234,7 +1246,7 @@ export default function InventoryPage() {
                                               setEditBatchExpiry(b.expiryDate);
                                               setEditBatchMrp(paiseToRupeesStr(b.mrpPaise));
                                               setEditBatchPtr(paiseToRupeesStr(b.ptrPaise));
-                                              setEditBatchPhysicalStock(String(b.stockBase));
+                                              setEditBatchPhysicalStock("");
                                               setEditBatchReason("");
                                               setShowEditBatchModal(true);
                                             }}
@@ -1259,42 +1271,13 @@ export default function InventoryPage() {
             </table>
           </div>
 
-          {/* 1-25 Page System Pagination Bar */}
-          <div className="px-4 py-3 border-t border-slate-200 dark:border-navy-700 bg-slate-50/50 dark:bg-navy-900/30 flex flex-wrap items-center justify-between gap-3 text-xs">
-            <span className="text-slate-500 dark:text-slate-400">
-              Showing Page <span className="font-semibold text-navy-900 dark:text-slate-100">{currentPage}</span> ({stockGrid.length} medicines loaded)
-            </span>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                disabled={currentPage <= 1 || loading}
-                className="px-3 py-1.5 rounded-md border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-navy-700 disabled:opacity-40 transition-colors font-medium shadow-xs flex items-center gap-1 cursor-pointer"
-              >
-                <ChevronLeft className="w-3.5 h-3.5" />
-                <span>Previous</span>
-              </button>
-              <span className="px-3 py-1 font-mono font-semibold bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 rounded-md text-navy-900 dark:text-slate-100 shadow-xs">
-                Page {currentPage}
-              </span>
-              <button
-                type="button"
-                onClick={() => setCurrentPage((p) => p + 1)}
-                disabled={stockGrid.length < pageSize || loading}
-                className="px-3 py-1.5 rounded-md border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-navy-700 disabled:opacity-40 transition-colors font-medium shadow-xs flex items-center gap-1 cursor-pointer"
-              >
-                <span>Next</span>
-                <ChevronRight className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
         </div>
       )}
 
       {/* Tab 2: Expiry Radar with 30/60/90 Day Filters */}
       {activeTab === "expiry" && (
         <div className="space-y-3">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs font-semibold text-slate-600 dark:text-slate-400">Expiry Window:</span>
             {[
               { key: "all", label: "All Active Batches" },
@@ -1317,7 +1300,7 @@ export default function InventoryPage() {
             ))}
           </div>
 
-          <div className="rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-hidden">
+          <div className="rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-x-auto">
             <table className="w-full text-xs text-left">
               <thead className="bg-slate-50 dark:bg-navy-900/50 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-navy-700 uppercase tracking-wider font-semibold">
                 <tr>
@@ -1381,6 +1364,37 @@ export default function InventoryPage() {
         </div>
       )}
 
+      {(activeTab === "stock" || activeTab === "expiry") && (
+          <div className="px-4 py-3 border-t border-slate-200 dark:border-navy-700 bg-slate-50/50 dark:bg-navy-900/30 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <span className="text-slate-500 dark:text-slate-400">
+              Inventory page <span className="font-semibold text-navy-900 dark:text-slate-100">{currentPage}</span> ({stockGrid.length} medicines loaded)
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                disabled={currentPage <= 1 || loading}
+                className="px-3 py-1.5 rounded-md border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-navy-700 disabled:opacity-40 transition-colors font-medium shadow-xs flex items-center gap-1 cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span>Previous</span>
+              </button>
+              <span className="px-3 py-1 font-mono font-semibold bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 rounded-md text-navy-900 dark:text-slate-100 shadow-xs">
+                Page {currentPage}
+              </span>
+              <button
+                type="button"
+                onClick={() => setCurrentPage((p) => p + 1)}
+                disabled={stockGrid.length < pageSize || loading}
+                className="px-3 py-1.5 rounded-md border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-navy-700 disabled:opacity-40 transition-colors font-medium shadow-xs flex items-center gap-1 cursor-pointer"
+              >
+                <span>Next</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+      )}
+
       {/* Tab 3: Shortbook (Order Diary) */}
       {activeTab === "shortbook" && (
         <div className="space-y-3">
@@ -1442,7 +1456,7 @@ export default function InventoryPage() {
           </div>
 
           {/* Shortbook Items Table */}
-          <div className="rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-hidden">
+          <div className="rounded-lg bg-white dark:bg-navy-800 border border-slate-200 dark:border-navy-700 shadow-sm overflow-x-auto">
             <table className="w-full text-xs text-left">
               <thead className="bg-slate-50 dark:bg-navy-900/50 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-navy-700 uppercase tracking-wider font-semibold">
                 <tr>
@@ -1761,36 +1775,36 @@ export default function InventoryPage() {
 
               <div className="grid grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="newMedRack" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Rack Location
                   </label>
                   <input
                     type="text"
-                    value={newMedRack}
+                    id="newMedRack" value={newMedRack}
                     onChange={(e) => setNewMedRack(e.target.value)}
                     placeholder="e.g. RACK-B2"
                     className="w-full h-8 px-2 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 font-mono"
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="newMedReorderLevel" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Reorder Level
                   </label>
                   <input
                     type="number"
-                    value={newMedReorderLevel}
+                    id="newMedReorderLevel" value={newMedReorderLevel}
                     onChange={(e) => setNewMedReorderLevel(e.target.value)}
                     placeholder="20"
                     className="w-full h-8 px-2 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 font-mono"
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="newMedBarcode" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Barcode (Optional)
                   </label>
                   <input
                     type="text"
-                    value={newMedBarcode}
+                    id="newMedBarcode" value={newMedBarcode}
                     onChange={(e) => setNewMedBarcode(e.target.value)}
                     placeholder="890..."
                     className="w-full h-8 px-2 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 font-mono"
@@ -1839,7 +1853,7 @@ export default function InventoryPage() {
                           type="text"
                           required={includeInitialBatch}
                           id="opening-batch"
-                    value={newBatchNo}
+                          value={newBatchNo}
                           onChange={(e) => setNewBatchNo(e.target.value)}
                           placeholder="e.g. B25K01"
                           className="w-full h-7 px-2 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-900 font-mono"
@@ -1853,7 +1867,7 @@ export default function InventoryPage() {
                           type="text"
                           required={includeInitialBatch}
                           id="opening-expiry"
-                    value={newBatchExpiry}
+                          value={newBatchExpiry}
                           onChange={(e) => setNewBatchExpiry(e.target.value)}
                           placeholder="06/28"
                           className="w-full h-7 px-2 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-900 font-mono"
@@ -1871,7 +1885,8 @@ export default function InventoryPage() {
                           step="0.01"
                           required={includeInitialBatch}
                           id="opening-mrp"
-                    value={newBatchMrp}
+                          min="0" inputMode="decimal"
+                          value={newBatchMrp}
                           onChange={(e) => setNewBatchMrp(e.target.value)}
                           placeholder="120.00"
                           className="w-full h-7 px-2 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-900 font-mono"
@@ -1886,7 +1901,8 @@ export default function InventoryPage() {
                           step="0.01"
                           required={includeInitialBatch}
                           id="opening-ptr"
-                    value={newBatchPtr}
+                          min="0" inputMode="decimal"
+                          value={newBatchPtr}
                           onChange={(e) => setNewBatchPtr(e.target.value)}
                           placeholder="85.50"
                           className="w-full h-7 px-2 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-900 font-mono"
@@ -1899,7 +1915,7 @@ export default function InventoryPage() {
                         <input
                           type="number"
                           id="opening-qty"
-                    value={newBatchQty}
+                    min="0" step="1" value={newBatchQty}
                           onChange={(e) => setNewBatchQty(e.target.value)}
                           placeholder="100"
                           className="w-full h-7 px-2 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-900 font-mono"
@@ -1935,7 +1951,7 @@ export default function InventoryPage() {
       {/* MODAL 2: ADD / RESTOCK BATCH */}
       {/* ---------------------------------------------------------------------- */}
       {showAddBatchModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-navy-950/50 backdrop-blur-sm p-4">
+        <div role="dialog" aria-modal="true" aria-label="Add / Restock Batch" className="fixed inset-0 z-50 flex items-center justify-center bg-navy-950/50 backdrop-blur-sm p-4">
           <div className="w-full max-w-md rounded-lg bg-white dark:bg-navy-900 shadow-xl border border-slate-200 dark:border-navy-700 p-5">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-navy-800">
               <div className="flex items-center gap-2">
@@ -1944,7 +1960,7 @@ export default function InventoryPage() {
                   Add / Restock Batch
                 </h3>
               </div>
-              <button onClick={() => setShowAddBatchModal(false)} className="text-slate-400 hover:text-slate-600">
+              <button aria-label="Close dialog" onClick={closeRestock} className="text-slate-400 hover:text-slate-600">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -1952,7 +1968,7 @@ export default function InventoryPage() {
             <form onSubmit={handleAddBatchSubmit} className="space-y-3 mt-4 text-xs">
               <div>
                 <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Medicine Formulation *
+                  Medicine on this page *
                 </label>
                 {addBatchPreselectedItem ? (
                   <div className="p-2 rounded bg-slate-50 dark:bg-navy-800 border border-slate-200 dark:border-navy-700 font-semibold text-navy-900 dark:text-slate-100">
@@ -1961,7 +1977,7 @@ export default function InventoryPage() {
                 ) : (
                   <select
                     required
-                    value={targetBatchItemId}
+                    aria-label="Medicine formulation" value={targetBatchItemId}
                     onChange={(e) => setTargetBatchItemId(e.target.value)}
                     className="w-full h-8 px-2 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800"
                   >
@@ -1977,26 +1993,26 @@ export default function InventoryPage() {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="targetBatchNo" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Batch Number *
                   </label>
                   <input
                     type="text"
                     required
-                    value={targetBatchNo}
+                    id="targetBatchNo" value={targetBatchNo}
                     onChange={(e) => setTargetBatchNo(e.target.value)}
                     placeholder="e.g. TL25C10"
                     className="w-full h-8 px-2.5 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 font-mono"
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="targetBatchExpiry" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Expiry Date * (MM/YY or YYYY-MM-DD)
                   </label>
                   <input
                     type="text"
                     required
-                    value={targetBatchExpiry}
+                    id="targetBatchExpiry" value={targetBatchExpiry}
                     onChange={(e) => setTargetBatchExpiry(e.target.value)}
                     placeholder="08/28"
                     className="w-full h-8 px-2.5 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 font-mono"
@@ -2006,28 +2022,30 @@ export default function InventoryPage() {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="targetBatchMrp" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     MRP in ₹ *
                   </label>
                   <input
                     type="number"
                     step="0.01"
                     required
-                    value={targetBatchMrp}
-                    onChange={(e) => setNewBatchMrp(e.target.value)}
+                    min="0" inputMode="decimal"
+                    id="targetBatchMrp" value={targetBatchMrp}
+                    onChange={(e) => setTargetBatchMrp(e.target.value)}
                     placeholder="e.g. 240.00"
                     className="w-full h-8 px-2.5 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 font-mono"
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="targetBatchPtr" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     PTR in ₹ *
                   </label>
                   <input
                     type="number"
                     step="0.01"
                     required
-                    value={targetBatchPtr}
+                    min="0" inputMode="decimal"
+                    id="targetBatchPtr" value={targetBatchPtr}
                     onChange={(e) => setTargetBatchPtr(e.target.value)}
                     placeholder="e.g. 171.40"
                     className="w-full h-8 px-2.5 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 font-mono"
@@ -2037,23 +2055,23 @@ export default function InventoryPage() {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="targetBatchQty" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Quantity to Add (Base Units)
                   </label>
                   <input
                     type="number"
-                    value={targetBatchQty}
+                    min="0" step="1" id="targetBatchQty" value={targetBatchQty}
                     onChange={(e) => setTargetBatchQty(e.target.value)}
                     placeholder="e.g. 150"
                     className="w-full h-8 px-2.5 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 font-mono"
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="targetBatchMoveType" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Stock Movement Type
                   </label>
                   <select
-                    value={targetBatchMoveType}
+                    id="targetBatchMoveType" value={targetBatchMoveType}
                     onChange={(e: any) => setTargetBatchMoveType(e.target.value)}
                     className="w-full h-8 px-2 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800"
                   >
@@ -2066,7 +2084,7 @@ export default function InventoryPage() {
               <div className="flex justify-end gap-2 pt-3 border-t border-slate-200 dark:border-navy-800">
                 <button
                   type="button"
-                  onClick={() => setShowAddBatchModal(false)}
+                  onClick={closeRestock}
                   className="px-3 py-1.5 rounded border border-slate-200 dark:border-navy-700 text-slate-600 dark:text-slate-300"
                 >
                   Cancel
@@ -2088,7 +2106,7 @@ export default function InventoryPage() {
       {/* MODAL 3: EDIT MEDICINE MASTER */}
       {/* ---------------------------------------------------------------------- */}
       {showEditMedicineModal && selectedMedicineToEdit && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-navy-950/50 backdrop-blur-sm p-4">
+        <div role="dialog" aria-modal="true" aria-label="Edit Formulation Master" className="fixed inset-0 z-50 flex items-center justify-center bg-navy-950/50 backdrop-blur-sm p-4">
           <div className="w-full max-w-md rounded-lg bg-white dark:bg-navy-900 shadow-xl border border-slate-200 dark:border-navy-700 p-5">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-navy-800">
               <div className="flex items-center gap-2">
@@ -2097,56 +2115,65 @@ export default function InventoryPage() {
                   Edit Formulation Master
                 </h3>
               </div>
-              <button onClick={() => setShowEditMedicineModal(false)} className="text-slate-400 hover:text-slate-600">
+              <button aria-label="Close dialog" onClick={() => setShowEditMedicineModal(false)} className="text-slate-400 hover:text-slate-600">
                 <X className="w-4 h-4" />
               </button>
             </div>
 
             <form onSubmit={handleEditMedicineSubmit} className="space-y-3 mt-4 text-xs">
               <div>
-                <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                <label htmlFor="editMedName" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Medicine Name *
                 </label>
                 <input
                   type="text"
                   required
-                  value={editMedName}
+                  id="editMedName" value={editMedName}
                   onChange={(e) => setEditMedName(e.target.value)}
                   className="w-full h-8 px-2.5 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 font-semibold"
                 />
               </div>
 
               <div>
-                <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                <label htmlFor="editMedGeneric" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Generic Composition / Salts
                 </label>
                 <input
                   type="text"
-                  value={editMedGeneric}
+                  id="editMedGeneric" value={editMedGeneric}
                   onChange={(e) => setEditMedGeneric(e.target.value)}
                   className="w-full h-8 px-2.5 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800"
                 />
               </div>
 
+              <div>
+                <label htmlFor="editMedManufacturer" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Manufacturer / Company
+                </label>
+                <input type="text" required id="editMedManufacturer" value={editMedManufacturer}
+                  onChange={(event) => setEditMedManufacturer(event.target.value)}
+                  className="w-full h-8 px-2.5 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800" />
+              </div>
+
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="editMedRack" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Rack Location
                   </label>
                   <input
                     type="text"
-                    value={editMedRack}
+                    id="editMedRack" value={editMedRack}
                     onChange={(e) => setEditMedRack(e.target.value)}
                     className="w-full h-8 px-2.5 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 font-mono"
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="editMedHsn" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     HSN Code
                   </label>
                   <input
                     type="text"
-                    value={editMedHsn}
+                    id="editMedHsn" value={editMedHsn}
                     onChange={(e) => setEditMedHsn(e.target.value)}
                     className="w-full h-8 px-2.5 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 font-mono"
                   />
@@ -2155,23 +2182,23 @@ export default function InventoryPage() {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="editMedReorderLevel" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Reorder Level
                   </label>
                   <input
                     type="number"
-                    value={editMedReorderLevel}
+                    id="editMedReorderLevel" value={editMedReorderLevel}
                     onChange={(e) => setEditMedReorderLevel(e.target.value)}
                     className="w-full h-8 px-2.5 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 font-mono"
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="editMedReorderQty" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Reorder Quantity
                   </label>
                   <input
                     type="number"
-                    value={editMedReorderQty}
+                    id="editMedReorderQty" value={editMedReorderQty}
                     onChange={(e) => setEditMedReorderQty(e.target.value)}
                     className="w-full h-8 px-2.5 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 font-mono"
                   />
@@ -2180,11 +2207,11 @@ export default function InventoryPage() {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="editMedSchedule" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Schedule Classification
                   </label>
                   <select
-                    value={editMedSchedule}
+                    id="editMedSchedule" value={editMedSchedule}
                     onChange={(e: any) => setEditMedSchedule(e.target.value)}
                     className="w-full h-8 px-2 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800"
                   >
@@ -2197,12 +2224,12 @@ export default function InventoryPage() {
                   </select>
                 </div>
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="editMedBarcode" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Barcode
                   </label>
                   <input
                     type="text"
-                    value={editMedBarcode}
+                    id="editMedBarcode" value={editMedBarcode}
                     onChange={(e) => setEditMedBarcode(e.target.value)}
                     className="w-full h-8 px-2.5 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 font-mono"
                   />
@@ -2240,7 +2267,7 @@ export default function InventoryPage() {
       {/* MODAL 4: EDIT BATCH & DIRECT STOCK CORRECTION */}
       {/* ---------------------------------------------------------------------- */}
       {showEditBatchModal && selectedBatchToEdit && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-navy-950/50 backdrop-blur-sm p-4">
+        <div role="dialog" aria-modal="true" aria-label="Edit Batch Details &amp; Stock Correction" className="fixed inset-0 z-50 flex items-center justify-center bg-navy-950/50 backdrop-blur-sm p-4">
           <div className="w-full max-w-md rounded-lg bg-white dark:bg-navy-900 shadow-xl border border-slate-200 dark:border-navy-700 p-5">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-navy-800">
               <div className="flex items-center gap-2">
@@ -2249,7 +2276,7 @@ export default function InventoryPage() {
                   Edit Batch Details & Stock Correction
                 </h3>
               </div>
-              <button onClick={() => setShowEditBatchModal(false)} className="text-slate-400 hover:text-slate-600">
+              <button aria-label="Close dialog" onClick={() => setShowEditBatchModal(false)} className="text-slate-400 hover:text-slate-600">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -2266,25 +2293,25 @@ export default function InventoryPage() {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="editBatchNo" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Batch Number
                   </label>
                   <input
                     type="text"
                     required
-                    value={editBatchNo}
+                    id="editBatchNo" value={editBatchNo}
                     onChange={(e) => setEditBatchNo(e.target.value)}
                     className="w-full h-8 px-2.5 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 font-mono"
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="editBatchExpiry" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Expiry Date (MM/YY or YYYY-MM-DD)
                   </label>
                   <input
                     type="text"
                     required
-                    value={editBatchExpiry}
+                    id="editBatchExpiry" value={editBatchExpiry}
                     onChange={(e) => setEditBatchExpiry(e.target.value)}
                     className="w-full h-8 px-2.5 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 font-mono"
                   />
@@ -2293,27 +2320,29 @@ export default function InventoryPage() {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="editBatchMrp" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     MRP in ₹
                   </label>
                   <input
                     type="number"
                     step="0.01"
                     required
-                    value={editBatchMrp}
+                    min="0" inputMode="decimal"
+                    id="editBatchMrp" value={editBatchMrp}
                     onChange={(e) => setEditBatchMrp(e.target.value)}
                     className="w-full h-8 px-2.5 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 font-mono"
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="editBatchPtr" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     PTR in ₹
                   </label>
                   <input
                     type="number"
                     step="0.01"
                     required
-                    value={editBatchPtr}
+                    min="0" inputMode="decimal"
+                    id="editBatchPtr" value={editBatchPtr}
                     onChange={(e) => setEditBatchPtr(e.target.value)}
                     className="w-full h-8 px-2.5 rounded border border-slate-200 dark:border-navy-700 bg-white dark:bg-navy-800 font-mono"
                   />
@@ -2332,12 +2361,13 @@ export default function InventoryPage() {
                 </div>
 
                 <div>
-                  <label className="block text-[10px] font-semibold text-teal-900 dark:text-teal-200 mb-1">
+                  <label htmlFor="editBatchPhysicalStock" className="block text-[10px] font-semibold text-teal-900 dark:text-teal-200 mb-1">
                     Actual Physical Count on Shelf ({selectedBatchToEdit.item.baseUnit})
                   </label>
                   <input
                     type="number"
-                    value={editBatchPhysicalStock}
+                    min="0" step="1" placeholder="Leave blank to keep current stock"
+                    id="editBatchPhysicalStock" value={editBatchPhysicalStock}
                     onChange={(e) => setEditBatchPhysicalStock(e.target.value)}
                     className="w-full h-8 px-2.5 rounded border border-teal-300 dark:border-teal-700 bg-white dark:bg-navy-900 font-mono font-bold"
                   />
@@ -2399,7 +2429,7 @@ export default function InventoryPage() {
       {/* MODAL 5: ADD SHORTBOOK ITEM */}
       {/* ---------------------------------------------------------------------- */}
       {showAddShortbookModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-navy-950/50 backdrop-blur-sm p-4">
+        <div role="dialog" aria-modal="true" aria-label="Add Item to Shortbook (Order Diary)" className="fixed inset-0 z-50 flex items-center justify-center bg-navy-950/50 backdrop-blur-sm p-4">
           <div className="w-full max-w-md rounded-lg bg-white dark:bg-navy-900 shadow-xl border border-slate-200 dark:border-navy-700 p-5">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-navy-800">
               <div className="flex items-center gap-2">
@@ -2408,7 +2438,7 @@ export default function InventoryPage() {
                   Add Item to Shortbook (Order Diary)
                 </h3>
               </div>
-              <button onClick={() => setShowAddShortbookModal(false)} className="text-slate-400 hover:text-slate-600">
+              <button aria-label="Close dialog" onClick={() => setShowAddShortbookModal(false)} className="text-slate-400 hover:text-slate-600">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -2536,7 +2566,7 @@ export default function InventoryPage() {
       {/* MODAL 6: WHATSAPP ORDER SHARE PREVIEW */}
       {/* ---------------------------------------------------------------------- */}
       {showWhatsAppModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-navy-950/50 backdrop-blur-sm p-4">
+        <div role="dialog" aria-modal="true" aria-label="Share Order via WhatsApp" className="fixed inset-0 z-50 flex items-center justify-center bg-navy-950/50 backdrop-blur-sm p-4">
           <div className="w-full max-w-lg rounded-lg bg-white dark:bg-navy-900 shadow-xl border border-slate-200 dark:border-navy-700 p-5">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-navy-800">
               <div className="flex items-center gap-2">
@@ -2545,7 +2575,7 @@ export default function InventoryPage() {
                   Share Order via WhatsApp
                 </h3>
               </div>
-              <button onClick={() => setShowWhatsAppModal(false)} className="text-slate-400 hover:text-slate-600">
+              <button aria-label="Close dialog" onClick={() => setShowWhatsAppModal(false)} className="text-slate-400 hover:text-slate-600">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -2615,24 +2645,24 @@ export default function InventoryPage() {
       {/* MODAL 7: STOCK ADJUSTMENT (PHYSICAL COUNT AUDIT) */}
       {/* ---------------------------------------------------------------------- */}
       {showAdjustModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-navy-950/50 backdrop-blur-sm p-4">
+        <div role="dialog" aria-modal="true" aria-label="Record Stock Adjustment" className="fixed inset-0 z-50 flex items-center justify-center bg-navy-950/50 backdrop-blur-sm p-4">
           <div className="w-full max-w-md rounded-lg bg-white dark:bg-navy-900 shadow-xl border border-slate-200 dark:border-navy-700 p-5">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-navy-800">
               <h3 className="font-bold text-sm text-navy-900 dark:text-slate-100">
                 Record Stock Adjustment
               </h3>
-              <button onClick={() => setShowAdjustModal(false)} className="text-slate-400 hover:text-slate-600">
+              <button aria-label="Close dialog" onClick={() => setShowAdjustModal(false)} className="text-slate-400 hover:text-slate-600">
                 <X className="w-4 h-4 stroke-[2]" />
               </button>
             </div>
 
             <form onSubmit={handleAdjustSubmit} className="space-y-3 mt-4 text-xs">
               <div>
-                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                  Medicine Batch *
+                <label htmlFor="adjustBatchId" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                  Medicine batch on this page *
                 </label>
                 <select
-                  value={adjustBatchId}
+                  id="adjustBatchId" value={adjustBatchId}
                   onChange={(e) => setAdjustBatchId(e.target.value)}
                   required
                   className="w-full h-8 px-2 rounded border border-slate-200 dark:border-navy-700 bg-slate-50 dark:bg-navy-800 font-mono"
@@ -2647,11 +2677,11 @@ export default function InventoryPage() {
               </div>
 
               <div>
-                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                <label htmlFor="adjustType" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
                   Adjustment Type *
                 </label>
                 <select
-                  value={adjustType}
+                  id="adjustType" value={adjustType}
                   onChange={(e: any) => setAdjustType(e.target.value)}
                   className="w-full h-8 px-2 rounded border border-slate-200 dark:border-navy-700 bg-slate-50 dark:bg-navy-800"
                 >
@@ -2662,12 +2692,12 @@ export default function InventoryPage() {
               </div>
 
               <div>
-                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                <label htmlFor="adjustQty" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
                   Quantity in Base Units (e.g. Tablets) *
                 </label>
                 <input
                   type="number"
-                  value={adjustQty}
+                  id="adjustQty" value={adjustQty}
                   onChange={(e) => setAdjustQty(e.target.value)}
                   required
                   placeholder="e.g. 10"
@@ -2676,12 +2706,12 @@ export default function InventoryPage() {
               </div>
 
               <div>
-                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                <label htmlFor="adjustReason" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
                   Reason / Audit Note
                 </label>
                 <input
                   type="text"
-                  value={adjustReason}
+                  id="adjustReason" value={adjustReason}
                   onChange={(e) => setAdjustReason(e.target.value)}
                   placeholder="e.g. Shelf physical audit discrepancy"
                   className="w-full h-8 px-2 rounded border border-slate-200 dark:border-navy-700 bg-slate-50 dark:bg-navy-800"

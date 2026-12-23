@@ -75,9 +75,9 @@ export default function ImportWizardPage() {
       if (res.ok) {
         const data = await res.json();
         setPastJobs(data || []);
-      }
-    } catch (err) {
-      console.error("Failed to load import jobs", err);
+      } else throw new Error();
+    } catch {
+      error("Could not load import jobs", "Check your connection and retry.");
     } finally {
       setLoading(false);
     }
@@ -439,6 +439,9 @@ export default function ImportWizardPage() {
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100 dark:divide-navy-700 font-sans">
+            {!pastJobs.length && <tr><td colSpan={7} className="p-5 text-center text-slate-500">
+              {loading ? "Loading import history…" : "No previous imports."}
+            </td></tr>}
             {pastJobs.map((j) => (
               <tr key={j.id} className="hover:bg-slate-50/70 dark:hover:bg-navy-750 transition-colors">
                 <td className="py-2.5 px-3 font-semibold text-navy-900 dark:text-slate-100">{j.filename}</td>
